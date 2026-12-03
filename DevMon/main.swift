@@ -337,6 +337,7 @@ final class Detector {
     private var history: [Int32: [Sample]] = [:]
     private var active: [String: Spike] = [:]         // "pid:kind" → 진행 중 경고
     private var memSpikeUntil: [Int32: Double] = [:]
+    private var memSpikeGrow: [Int32: Double] = [:]    // 감지했을 때 늘어난 양 (MB)
     private var hotSince: [Int32: Double] = [:]       // cpuPinned% 이상이 시작된 시각
     private var veryHotSince: [Int32: Double] = [:]   // cpuSustained% 이상이 시작된 시각
     private(set) var sampleCount = 0
@@ -346,7 +347,7 @@ final class Detector {
         sampleCount += 1
         let alive = Set(procs.map(\.pid))
         for pid in history.keys where !alive.contains(pid) { history.removeValue(forKey: pid) }
-        for pid in memSpikeUntil.keys where !alive.contains(pid) { memSpikeUntil.removeValue(forKey: pid) }
+        for pid in memSpikeUntil.keys where !alive.contains(pid) { memSpikeUntil.removeValue(forKey: pid); memSpikeGrow.removeValue(forKey: pid) }
         for pid in hotSince.keys where !alive.contains(pid) { hotSince.removeValue(forKey: pid) }
         for pid in veryHotSince.keys where !alive.contains(pid) { veryHotSince.removeValue(forKey: pid) }
         for (k, v) in active where !alive.contains(v.pid) { active.removeValue(forKey: k) }
@@ -361,7 +362,7 @@ final class Detector {
                 let key = "\(p.pid):\(kind.rawValue)"
                 let since = active[key]?.since ?? now
                 let s = Spike(pid: p.pid, name: p.name, kind: kind, cpu: p.cpu, memMB: p.memMB,
-                              detail: Self.detail(p, kind, h), since: since)
+                              detail: Self.detail(p, kind, h, grown: memSpikeGrow[p.pid]), since: since)
                 active[key] = s
                 spikes.append(s)
             }
@@ -417,6 +418,7 @@ final class Detector {
         if warm, let old = h.first(where: { now - $0.t <= Config.memSpikeWindow }),
            now - old.t >= Config.memSpikeWindow / 2, p.memMB - old.mem >= Config.memSpikeMB {
             memSpikeUntil[p.pid] = now + Config.memSpikeHold
+            memSpikeGrow[p.pid] = max(memSpikeGrow[p.pid] ?? 0, p.memMB - old.mem)
         }
         if let until = memSpikeUntil[p.pid], now < until { kinds.append(.memSpike) }
         // 메모리 과다
@@ -439,12 +441,12 @@ final class Detector {
         return Config.buildTools.contains(p.name)
     }
 
-    private static func detail(_ p: Proc, _ kind: Spike.Kind, _ h: [Sample]) -> String {
+    private static func detail(_ p: Proc, _ kind: Spike.Kind, _ h: [Sample], grown: Double? = nil) -> String {
         switch kind {
         case .cpuSpike, .cpuSustained:
             return "🔥 \(p.name) \(Int(p.cpu))% · PID \(p.pid)"
         case .memSpike:
-            let grow = p.memMB - (h.first?.mem ?? p.memMB)
+            let grow = grown ?? (p.memMB - (h.first?.mem ?? p.memMB))
             return "🧠 \(p.name) +\(gb(max(grow, 0)))/\(Int(Config.memSpikeWindow / 60))분 · PID \(p.pid)"
         case .memHuge:
             return "🧠 \(p.name) \(gb(p.memMB)) · PID \(p.pid)"
@@ -1668,9 +1670,7 @@ final class StatusPanel {
         fx.material = .hudWindow
         fx.blendingMode = .behindWindow
         fx.state = .active
-        fx.wantsLayer = true
-        fx.layer?.cornerRadius = 14
-        fx.layer?.masksToBounds = true
+        fx.maskImage = StatusPanel.roundedMask(14)   // 레이어로 깎으면 창 테두리·그림자는 네모로 남음
         panel.contentView = fx
 
         scroll.drawsBackground = false
@@ -1680,6 +1680,18 @@ final class StatusPanel {
         scroll.autoresizingMask = [.width, .height]
         scroll.frame = fx.bounds
         fx.addSubview(scroll)
+    }
+
+    static func roundedMask(_ r: CGFloat) -> NSImage {
+        let d = r * 2 + 1
+        let img = NSImage(size: NSSize(width: d, height: d), flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r).fill()
+            return true
+        }
+        img.capInsets = NSEdgeInsets(top: r, left: r, bottom: r, right: r)
+        img.resizingMode = .stretch
+        return img
     }
 
     // MARK: 열고 닫기
@@ -1911,6 +1923,7 @@ final class StatusPanel {
         f.size = CGSize(width: W, height: h)
         if f.minY < 8, let vf = (panel.screen ?? NSScreen.main)?.visibleFrame { f.origin.y = max(vf.minY + 8, f.minY) }
         panel.setFrame(f, display: true)
+        panel.invalidateShadow()
     }
 }
 
@@ -2321,6 +2334,8 @@ func selfTest() -> Bool {
     let d3 = Detector()
     for i in 0..<21 { r = d3.update([P(300, nil, mem: 500 + Double(i) * 75, name: "leak")], now: t); t += 3 }
     check("1분에 +1.5GB → 메모리 급증", r.spikes.first?.kind == .memSpike)
+    for _ in 0..<40 { r = d3.update([P(300, nil, mem: 2000, name: "leak")], now: t); t += 3 }
+    check("2분 뒤에도 말풍선은 +1.5GB 유지 (+0MB 아님)", r.spikes.first?.kind == .memSpike && r.headline.contains("+1.5GB"))
     r = Detector().update([P(301, nil, mem: 17000, name: "big")], now: t)
     check("17GB → 메모리 과다", r.spikes.first?.kind == .memHuge)
     check("9GB 꾸준히 → 괜찮음", Detector().update([P(303, nil, mem: 9000, name: "ide")], now: t).level == .ok)
