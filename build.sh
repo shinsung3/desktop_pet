@@ -4,7 +4,8 @@
 #   ./build.sh rudolph    → 루돌프만
 #   ./build.sh travel     → 여행 비행기만
 #   ./build.sh payday     → 월급 만 원만
-# 결과물: build/Rudolph.app, build/TravelPlane.app, build/PaydayPet.app
+#   ./build.sh devmon     → 데브몬만
+# 결과물: build/Rudolph.app, build/TravelPlane.app, build/PaydayPet.app, build/DevMon.app
 set -e
 cd "$(dirname "$0")"
 mkdir -p build
@@ -51,10 +52,12 @@ case $target in
   rudolph) build_app Rudolph Rudolph "루돌프" local.desktoppet.rudolph ;;
   travel)  build_app TravelPlane TravelPlane "여행 비행기" local.desktoppet.travel ;;
   payday)  build_app PaydayPet PaydayPet "월급 만 원" local.desktoppet.payday ;;
+  devmon)  build_app DevMon DevMon "데브몬" local.desktoppet.devmon ;;
   all)
     build_app Rudolph Rudolph "루돌프" local.desktoppet.rudolph
     build_app TravelPlane TravelPlane "여행 비행기" local.desktoppet.travel
     build_app PaydayPet PaydayPet "월급 만 원" local.desktoppet.payday
+    build_app DevMon DevMon "데브몬" local.desktoppet.devmon
     ;;
-  *) echo "사용법: ./build.sh [rudolph|travel|payday]"; exit 1 ;;
+  *) echo "사용법: ./build.sh [rudolph|travel|payday|devmon]"; exit 1 ;;
 esac
