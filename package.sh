@@ -15,7 +15,7 @@ for exe in Rudolph TravelPlane PaydayPet DevMon; do
   stage=$(mktemp -d)
   cp -R "build/$exe.app" "$stage/"
   cp "dist-readme/맥에서-처음-여는-법.txt" "$stage/"
-  [[ $exe == DevMon ]] && cp "dist-readme/데브몬-사용법.txt" "$stage/"
+  [[ $exe == DevMon ]] && cp "dist-readme/데브몬-사용법.txt" "dist-readme/데브몬-설치.command" "$stage/"
   ditto -c -k --norsrc --noextattr "$stage" "dist/$exe-mac.zip"
   rm -rf "$stage"
 done
