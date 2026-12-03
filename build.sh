@@ -1,23 +1,28 @@
 #!/bin/zsh
-# 루돌프 데스크톱 펫 빌드 → DesktopPet.app 생성
+# 데스크톱 펫 빌드
+#   ./build.sh            → 두 펫 모두 빌드
+#   ./build.sh rudolph    → 루돌프만
+#   ./build.sh travel     → 여행 비행기만
+# 결과물: build/Rudolph.app, build/TravelPlane.app
 set -e
 cd "$(dirname "$0")"
+mkdir -p build
 
-APP=DesktopPet.app
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
-
-swiftc -O -swift-version 5 -framework AppKit Sources/main.swift -o "$APP/Contents/MacOS/DesktopPet"
-
-cat > "$APP/Contents/Info.plist" <<'EOF'
+build_app() {
+  local src=$1 exe=$2 display=$3 bundle_id=$4
+  local app="build/$exe.app"
+  rm -rf "$app"
+  mkdir -p "$app/Contents/MacOS"
+  swiftc -O -swift-version 5 -framework AppKit "$src/main.swift" -o "$app/Contents/MacOS/$exe"
+  cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>DesktopPet</string>
-  <key>CFBundleDisplayName</key><string>루돌프</string>
-  <key>CFBundleIdentifier</key><string>local.desktoppet.rudolph</string>
-  <key>CFBundleExecutable</key><string>DesktopPet</string>
+  <key>CFBundleName</key><string>$exe</string>
+  <key>CFBundleDisplayName</key><string>$display</string>
+  <key>CFBundleIdentifier</key><string>$bundle_id</string>
+  <key>CFBundleExecutable</key><string>$exe</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>CFBundleShortVersionString</key><string>0.1</string>
@@ -27,6 +32,17 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 </dict>
 </plist>
 EOF
+  codesign --force --sign - "$app" >/dev/null 2>&1 || true
+  echo "빌드 완료: $(pwd)/$app"
+}
 
-codesign --force --sign - "$APP" >/dev/null 2>&1 || true
-echo "빌드 완료: $(pwd)/$APP"
+target=${1:-all}
+case $target in
+  rudolph) build_app Rudolph Rudolph "루돌프" local.desktoppet.rudolph ;;
+  travel)  build_app TravelPlane TravelPlane "여행 비행기" local.desktoppet.travel ;;
+  all)
+    build_app Rudolph Rudolph "루돌프" local.desktoppet.rudolph
+    build_app TravelPlane TravelPlane "여행 비행기" local.desktoppet.travel
+    ;;
+  *) echo "사용법: ./build.sh [rudolph|travel]"; exit 1 ;;
+esac

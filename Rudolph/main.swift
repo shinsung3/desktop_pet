@@ -38,8 +38,8 @@ enum Sprites {
     ]
 
     static let cols = 26   // 24 + 외곽선 여백 2
-    static let rows = 25
-    static let ground = 23 // 발굽 줄
+    static let rows = 27   // 폴짝 뛸 때 뿔이 안 잘리도록 위쪽 여백 포함
+    static let ground = 25 // 발굽 줄
     static var width: CGFloat { CGFloat(cols) * Config.px }
     static var height: CGFloat { CGFloat(rows) * Config.px }
 
@@ -69,7 +69,7 @@ enum Sprites {
         if let g = cache[key] { return g }
 
         var g = Array(repeating: Array(repeating: Character("."), count: cols), count: rows)
-        let top = p.lying ? 7 : 2 - p.bob
+        let top = p.lying ? 9 : 4 - p.bob
 
         if !p.lying {
             let hips: [(Int, Character)] = [(4, "D"), (13, "D"), (6, "B"), (15, "B")]
