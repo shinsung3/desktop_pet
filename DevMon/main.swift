@@ -20,14 +20,21 @@ enum Config {
     static let historySeconds: Double = 120          // 프로세스별로 기억하는 기간
     static let portInterval: Double = 6              // LISTEN 포트 확인 주기
 
-    // 🔴 CPU 급증: 최근 cpuSpikeStreak번 연속 cpuSpikeNow% 이상 + 그 전 평균이 cpuSpikeBaseline% 미만
-    static let cpuSpikeNow: Double = 150             // %CPU (100 = 코어 1개)
-    static let cpuSpikeBaseline: Double = 50
+    // 🔴 CPU 급증: 최근 cpuSpikeStreak번(약 9초) 연속 cpuSpikeNow% 이상 + 그 전 1분 평균이 cpuSpikeBaseline% 미만
+    //    (코어 1개를 꽉 쓰는 무한루프도 잡히게 95%)
+    static let cpuSpikeNow: Double = 95              // %CPU (100 = 코어 1개)
+    static let cpuSpikeBaseline: Double = 40
     static let cpuSpikeStreak = 3
-    static let cpuSpikeClear: Double = 100           // 이 아래로 내려가면 경고 해제
-    // 🔴 CPU 지속 과부하: cpuSustainedSeconds 넘게 계속 cpuSustained% 이상
+    static let cpuSpikeClear: Double = 60            // 이 아래로 내려가면 경고 해제
+    // 🔴 CPU 계속 높음: cpuSustained% 이상이 1분, 또는 코어 1개(cpuPinned%) 이상이 5분 넘게 이어짐
     static let cpuSustained: Double = 300
     static let cpuSustainedSeconds: Double = 60
+    static let cpuPinned: Double = 95
+    static let cpuPinnedSeconds: Double = 300
+    // 빌드 도구는 원래 순간적으로 CPU를 많이 씀 → 급증은 안 보고, 10분 넘게 계속 높을 때만 경고
+    static let buildSustainedSeconds: Double = 600
+    static let buildTools: Set<String> = ["javac", "kotlinc", "swift-frontend", "swiftc", "clang", "ld", "rustc",
+                                          "cargo", "tsc", "esbuild", "Launcher", "BuildMain"]
     // 🔴 메모리 급증: memSpikeWindow초 사이 RSS가 memSpikeMB 이상 늘어남
     static let memSpikeMB: Double = 1024
     static let memSpikeWindow: Double = 60
@@ -330,6 +337,8 @@ final class Detector {
     private var history: [Int32: [Sample]] = [:]
     private var active: [String: Spike] = [:]         // "pid:kind" → 진행 중 경고
     private var memSpikeUntil: [Int32: Double] = [:]
+    private var hotSince: [Int32: Double] = [:]       // cpuPinned% 이상이 시작된 시각
+    private var veryHotSince: [Int32: Double] = [:]   // cpuSustained% 이상이 시작된 시각
     private(set) var sampleCount = 0
     private let myPid = getpid()
 
@@ -338,6 +347,8 @@ final class Detector {
         let alive = Set(procs.map(\.pid))
         for pid in history.keys where !alive.contains(pid) { history.removeValue(forKey: pid) }
         for pid in memSpikeUntil.keys where !alive.contains(pid) { memSpikeUntil.removeValue(forKey: pid) }
+        for pid in hotSince.keys where !alive.contains(pid) { hotSince.removeValue(forKey: pid) }
+        for pid in veryHotSince.keys where !alive.contains(pid) { veryHotSince.removeValue(forKey: pid) }
         for (k, v) in active where !alive.contains(v.pid) { active.removeValue(forKey: k) }
 
         var spikes: [Spike] = []
@@ -381,10 +392,11 @@ final class Detector {
         let warm = p.age >= Config.warmupSeconds
         let wasActive = { (k: Spike.Kind) in self.active["\(p.pid):\(k.rawValue)"] != nil }
 
+        let build = Self.isBuildTool(p)
         // CPU 급증 (진행 중이면 cpuSpikeClear 아래로 내려갈 때까지 유지)
         if wasActive(.cpuSpike) {
             if p.cpu >= Config.cpuSpikeClear { kinds.append(.cpuSpike) }
-        } else if warm, h.count > Config.cpuSpikeStreak + 2 {
+        } else if warm, !build, h.count > Config.cpuSpikeStreak + 2 {
             let recent = h.suffix(Config.cpuSpikeStreak)
             let before = h.dropLast(Config.cpuSpikeStreak).filter { now - $0.t <= 60 + Config.sampleInterval * Double(Config.cpuSpikeStreak) }
             if recent.allSatisfy({ $0.cpu >= Config.cpuSpikeNow }), before.count >= 3,
@@ -392,10 +404,13 @@ final class Detector {
                 kinds.append(.cpuSpike)
             }
         }
-        // CPU 지속 과부하
-        if let first = h.first, now - first.t >= Config.cpuSustainedSeconds,
-           h.filter({ now - $0.t <= Config.cpuSustainedSeconds }).allSatisfy({ $0.cpu >= Config.cpuSustained }),
-           !kinds.contains(.cpuSpike) {
+        // CPU 계속 높음 (잠깐 살짝 내려가는 건 봐줌: 70~80% 아래로 내려가야 시간 초기화)
+        let hot = Self.since(&hotSince, p.pid, now, on: p.cpu >= Config.cpuPinned, off: p.cpu < Config.cpuPinned * 0.7)
+        let veryHot = Self.since(&veryHotSince, p.pid, now, on: p.cpu >= Config.cpuSustained, off: p.cpu < Config.cpuSustained * 0.8)
+        let needVery = build ? Config.buildSustainedSeconds : Config.cpuSustainedSeconds
+        let needHot = build ? Config.buildSustainedSeconds : Config.cpuPinnedSeconds
+        if !kinds.contains(.cpuSpike),
+           veryHot.map({ now - $0 >= needVery }) == true || hot.map({ now - $0 >= needHot }) == true {
             kinds.append(.cpuSustained)
         }
         // 메모리 급증 (memSpikeHold 동안 유지)
@@ -407,6 +422,21 @@ final class Detector {
         // 메모리 과다
         if p.memMB >= Config.memHugeMB && !kinds.contains(.memSpike) { kinds.append(.memHuge) }
         return kinds
+    }
+
+    /// on이면 시작 시각 기록(이미 있으면 유지), off면 지움. 사이 구간은 그대로.
+    private static func since(_ d: inout [Int32: Double], _ pid: Int32, _ now: Double, on: Bool, off: Bool) -> Double? {
+        if on { if d[pid] == nil { d[pid] = now } } else if off { d[pid] = nil }
+        return d[pid]
+    }
+
+    static func isBuildTool(_ p: Proc) -> Bool {
+        if let j = p.java {
+            let sn = Collector.shortName(j)
+            return Config.daemons.contains(sn) || Config.buildLeftovers.contains(j) || Config.buildLeftovers.contains(sn)
+                || Config.buildTools.contains(sn)
+        }
+        return Config.buildTools.contains(p.name)
     }
 
     private static func detail(_ p: Proc, _ kind: Spike.Kind, _ h: [Sample]) -> String {
@@ -2251,6 +2281,29 @@ func selfTest() -> Bool {
     check("계속 180%면 경고 유지", r.spikes.first?.kind == .cpuSpike)
     r = d.update([P(100, nil, cpu: 20, name: "busy")], now: t); t += 3
     check("내려가면 해제", r.level == .ok)
+
+    // 코어 1개 꽉 (무한루프) 갑자기 → 급증
+    let d5 = Detector()
+    for _ in 0..<20 { r = d5.update([P(500, nil, cpu: 3, name: "loop")], now: t); t += 3 }
+    for _ in 0..<3 { r = d5.update([P(500, nil, cpu: 99, name: "loop")], now: t); t += 3 }
+    check("평소 3% → 99% 3번 → CPU 급증 (약 9초)", r.spikes.first?.kind == .cpuSpike)
+
+    // 빌드 도구는 순간 800%여도 급증 아님, 10분 넘게 계속이면 경고
+    let d6 = Detector()
+    for _ in 0..<20 { r = d6.update([P(600, gd, cpu: 2)], now: t); t += 3 }
+    for _ in 0..<40 { r = d6.update([P(600, gd, cpu: 800)], now: t); t += 3 }
+    check("GradleDaemon 빌드 중 800% 2분 → 경고 없음", r.level == .ok)
+    for _ in 0..<165 { r = d6.update([P(600, gd, cpu: 800)], now: t); t += 3 }
+    check("GradleDaemon 800% 10분 넘게 → 과부하", r.spikes.first?.kind == .cpuSustained)
+    let d7 = Detector()
+    for _ in 0..<20 { r = d7.update([P(700, jc, cpu: 2)], now: t); t += 3 }
+    for _ in 0..<5 { r = d7.update([P(700, jc, cpu: 250)], now: t); t += 3 }
+    check("javac 컴파일 250% → 급증 아님", r.level == .ok)
+
+    // 코어 1개를 5분 넘게 계속 → 과부하 (원래 바빴어도)
+    let d8 = Detector()
+    for i in 0..<106 { r = d8.update([P(800, nil, cpu: i % 7 == 0 ? 80 : 100, name: "pinned")], now: t); t += 3 }
+    check("100% 5분 계속 (가끔 80%) → 과부하", r.spikes.first?.kind == .cpuSustained)
 
     // 원래 바쁜 프로세스(평소 200%)는 급증 아님, 400%가 1분 넘게 지속되면 과부하
     let d2 = Detector()
