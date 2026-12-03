@@ -14,7 +14,16 @@ build_app() {
   local app="build/$exe.app"
   rm -rf "$app"
   mkdir -p "$app/Contents/MacOS"
-  swiftc -O -swift-version 5 -framework AppKit "$src/main.swift" -o "$app/Contents/MacOS/$exe"
+  if [[ -n "$UNIVERSAL" ]]; then
+    # 애플 실리콘 + 인텔 맥 모두에서 돌아가는 유니버설 앱 (배포용)
+    local tmp=$(mktemp -d)
+    swiftc -O -swift-version 5 -framework AppKit -target arm64-apple-macos13 "$src/main.swift" -o "$tmp/arm64"
+    swiftc -O -swift-version 5 -framework AppKit -target x86_64-apple-macos13 "$src/main.swift" -o "$tmp/x86_64"
+    lipo -create "$tmp/arm64" "$tmp/x86_64" -output "$app/Contents/MacOS/$exe"
+    rm -rf "$tmp"
+  else
+    swiftc -O -swift-version 5 -framework AppKit "$src/main.swift" -o "$app/Contents/MacOS/$exe"
+  fi
   cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

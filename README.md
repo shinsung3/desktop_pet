@@ -107,6 +107,32 @@ pkill -x PaydayPet
 - **월급날 당일**에는 하루 종일 돈이 쏟아지고, 말풍선에 "월급날!"이 나옵니다.
 - 메뉴바 💰 메뉴 맨 위에서도 다음 월급날과 남은 날을 볼 수 있습니다.
 
+## 친구들에게 나눠주기
+
+```bash
+./package.sh
+```
+
+`dist/` 폴더에 보낼 파일이 만들어집니다. zip 하나씩 카카오톡, 메일, AirDrop 등으로 보내면 됩니다. 각 zip 안에 받는 사람용 안내문이 들어 있습니다.
+
+| 파일 | 대상 | 크기 |
+|---|---|---|
+| `Rudolph-mac.zip` | 맥 (애플 실리콘 + 인텔) | 약 120KB |
+| `TravelPlane-mac.zip` | 맥 | 약 130KB |
+| `PaydayPet-mac.zip` | 맥 | 약 150KB |
+| `Rudolph-windows.zip` | 윈도우 10/11 (64비트) | 약 58MB |
+
+**받는 사람이 처음 열 때**
+
+- **맥**: 애플 개발자 서명이 없어서 처음엔 "확인되지 않은 개발자" 경고가 뜹니다. 앱을 **오른쪽 클릭 → 열기 → 열기**를 누르면 됩니다. 안 되면 시스템 설정 → 개인정보 보호 및 보안에서 **그래도 열기**를 누르세요.
+- **윈도우**: "Windows의 PC 보호" 창이 뜨면 **추가 정보 → 실행**을 누르세요. .NET은 따로 설치하지 않아도 됩니다.
+
+**참고**
+
+- 윈도우 버전은 지금 루돌프만 있습니다. 코드는 `Windows/Rudolph/`, 빌드 방법은 [Windows/README.md](Windows/README.md)를 보세요. `dotnet`이 설치돼 있으면 `package.sh`가 exe를 새로 빌드하고, 없으면 `Windows/Rudolph/publish/Rudolph.exe`에 이미 있는 파일을 씁니다.
+- 경고 없이 바로 열리게 하려면 서명이 필요합니다. 맥은 Apple Developer Program(연 $99) 가입 후 공증(notarize)을, 윈도우는 코드 서명 인증서를 받아야 합니다.
+- 카카오톡이 큰 파일(58MB)을 막으면 Google Drive나 GitHub Releases에 올리고 링크를 보내세요.
+
 ## 로그인할 때 자동으로 켜기
 
 시스템 설정 → 일반 → 로그인 항목 → `+`를 눌러 `build/` 안에서 원하는 펫 앱을 추가하세요. 원하는 앱만 추가하면 됩니다.
@@ -118,6 +144,9 @@ Rudolph/main.swift       루돌프 (AppKit, 파일 하나)
 TravelPlane/main.swift   여행 비행기 (AppKit, 파일 하나)
 PaydayPet/main.swift     월급 만 원 (AppKit, 파일 하나)
 build.sh                 빌드 스크립트 → build/*.app
+package.sh               나눠줄 zip 만들기 → dist/
+dist-readme/             zip에 같이 넣는 받는 사람용 안내문
+Windows/Rudolph/         루돌프 윈도우 버전 (C# WinForms)
 previews/                README용 미리보기 이미지
 ```
 
