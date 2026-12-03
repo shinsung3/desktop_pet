@@ -11,6 +11,7 @@ import AppKit
 //   DevMon --dump --samples 20    3초 간격으로 20번 수집한 뒤 출력 (급증 판정 확인용)
 //   DevMon --selftest             판정 규칙 자체 테스트
 //   DevMon --render out.png       상태별 모습 미리보기 PNG
+//   DevMon --render-panel out.png 상태 패널 미리보기 PNG (가짜 데이터)
 
 // MARK: - 설정값
 
@@ -1244,17 +1245,18 @@ final class Pet {
             }
             if hypot(vel.dx, vel.dy) > 60 { enter(.glide) } else { vel = .zero; pickNext() }
         } else {
-            poke()
+            let opened = AppDelegate.shared?.togglePanel() ?? false
+            poke(bubble: !opened)
         }
     }
 
-    /// 클릭: 폴짝 + 지금 상태 말풍선 (M3에서 상태 패널로 바뀜)
-    func poke() {
+    /// 클릭: 폴짝 + (패널을 닫을 때만) 지금 상태 말풍선
+    func poke(bubble: Bool = true) {
         if state != .alarm && state != .worry { enter(.idle, duration: PetConfig.bubbleDuration) }
         vel = .zero
         if state != .alarm { hopT = 0; squash = 0.8 }
         faceMouse()
-        showBubble()
+        if bubble { showBubble() }
         if level == .ok {
             for i in 0..<3 {
                 spawn(Sprites.heart, color: hex(0xFF5C8A), scale: 2,
@@ -1268,6 +1270,7 @@ final class Pet {
         let menu = NSMenu()
         let target = MenuTarget(pet: self)
         let items = [
+            NSMenuItem(title: "상태 보기 (클릭)", action: #selector(MenuTarget.panel(_:)), keyEquivalent: ""),
             NSMenuItem(title: "대시보드 보기", action: #selector(MenuTarget.dashboard(_:)), keyEquivalent: ""),
             NSMenuItem.separator(),
             NSMenuItem(title: state == .sleep ? "깨우기" : "재우기", action: #selector(MenuTarget.toggleSleep(_:)), keyEquivalent: ""),
@@ -1501,10 +1504,389 @@ final class MenuTarget: NSObject {
     }
     @objc func toggleMute(_ sender: Any?) { AppDelegate.shared?.toggleMute() }
     @objc func dashboard(_ sender: Any?) { AppDelegate.shared?.openDashboard() }
+    @objc func panel(_ sender: Any?) { _ = AppDelegate.shared?.togglePanel() }
     @objc func quit(_ sender: Any?) {
         pet?.leave()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NSApp.terminate(nil) }
     }
+}
+
+// MARK: - 상태 패널 (펫 클릭 → 지금 문제 + 범인 목록 + kill -9)
+
+struct TopRow {
+    let pid: Int32
+    let name: String
+    let cpu: Double
+    let memMB: Double
+    let ports: [Int]
+}
+
+/// 패널에 보여줄 한 번의 수집 결과
+struct Snapshot {
+    let report: Report
+    let topCPU: [TopRow]
+    let topMem: [TopRow]
+    let totalCPU: Double          // 전체 %CPU (100 = 코어 1개)
+    let cpuHistory: [Double]      // 0...1 (전체 코어 대비)
+
+    static func make(_ r: Report, procs: [Proc], history: [Double]) -> Snapshot {
+        func row(_ p: Proc) -> TopRow { TopRow(pid: p.pid, name: p.name, cpu: p.cpu, memMB: p.memMB, ports: p.serverPorts) }
+        let total = procs.reduce(0) { $0 + $1.cpu }
+        return Snapshot(report: r,
+                        topCPU: procs.filter { $0.cpu >= 1 }.sorted { $0.cpu > $1.cpu }.prefix(5).map(row),
+                        topMem: procs.sorted { $0.memMB > $1.memMB }.prefix(5).map(row),
+                        totalCPU: total, cpuHistory: history)
+    }
+}
+
+/// kill -9. 내 프로세스만, 1번·데브몬 자신은 안 됨.
+enum Killer {
+    static func owner(_ pid: Int32) -> UInt32? {
+        var info = proc_bsdshortinfo()
+        let size = Int32(MemoryLayout<proc_bsdshortinfo>.size)
+        return proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &info, size) == size ? info.pbsi_uid : nil
+    }
+    static func canKill(_ pid: Int32) -> Bool { pid > 1 && pid != getpid() && owner(pid) == getuid() }
+
+    /// 성공하면 nil, 실패하면 이유
+    static func kill9(_ pid: Int32) -> String? {
+        guard pid > 1, pid != getpid() else { return "이건 끌 수 없어요" }
+        guard let uid = owner(pid) else { return nil }               // 이미 없음 → 꺼진 걸로 봄
+        guard uid == getuid() else { return "내 프로세스가 아니라 못 꺼요" }
+        if Darwin.kill(pid, SIGKILL) == 0 || errno == ESRCH { return nil }
+        return String(cString: strerror(errno))
+    }
+}
+
+final class ActionButton: NSButton {
+    var onClick: () -> Void = {}
+    convenience init(_ title: String, danger: Bool = false, enabled: Bool = true, _ f: @escaping () -> Void) {
+        self.init(frame: .zero)
+        self.title = title
+        onClick = f
+        target = self
+        action = #selector(fire)
+        bezelStyle = .rounded
+        controlSize = .small
+        font = .systemFont(ofSize: 11, weight: danger ? .semibold : .regular)
+        if danger { bezelColor = .systemRed }
+        isEnabled = enabled
+        sizeToFit()
+    }
+    @objc func fire() { onClick() }
+}
+
+final class FlippedView: NSView { override var isFlipped: Bool { true } }
+
+/// 전체 CPU 미니 그래프 (최근 2분)
+final class GraphView: NSView {
+    var values: [Double] = []
+    var color: NSColor = .systemGreen
+    override func draw(_ r: NSRect) {
+        let b = bounds
+        NSColor(white: 1, alpha: 0.06).setFill()
+        NSBezierPath(roundedRect: b, xRadius: 6, yRadius: 6).fill()
+        NSColor(white: 1, alpha: 0.10).setStroke()
+        for f in [0.5] {
+            let y = b.minY + b.height * f
+            let p = NSBezierPath(); p.move(to: CGPoint(x: b.minX + 4, y: y)); p.line(to: CGPoint(x: b.maxX - 4, y: y))
+            p.setLineDash([2, 3], count: 2, phase: 0); p.stroke()
+        }
+        guard values.count > 1 else { return }
+        let n = 40, step = (b.width - 8) / CGFloat(n - 1)
+        let vs = values.suffix(n)
+        let x0 = b.maxX - 4 - step * CGFloat(vs.count - 1)
+        let line = NSBezierPath()
+        for (i, v) in vs.enumerated() {
+            let pt = CGPoint(x: x0 + step * CGFloat(i), y: b.minY + 3 + (b.height - 6) * CGFloat(min(max(v, 0), 1)))
+            if i == 0 { line.move(to: pt) } else { line.line(to: pt) }
+        }
+        let fill = line.copy() as! NSBezierPath
+        fill.line(to: CGPoint(x: b.maxX - 4, y: b.minY + 3)); fill.line(to: CGPoint(x: x0, y: b.minY + 3)); fill.close()
+        color.withAlphaComponent(0.18).setFill(); fill.fill()
+        color.setStroke(); line.lineWidth = 1.5; line.stroke()
+    }
+}
+
+final class StatusPanel {
+    static let width: CGFloat = 400
+    let panel: NSPanel
+    let scroll = NSScrollView()
+    let content = FlippedView()
+    var snapshot: Snapshot?
+    var pending: String?              // 확인 대기 중인 kill: "p<pid>" 또는 "g<그룹>"
+    var pendingTimer: Timer?
+    var toast: (text: String, ok: Bool, at: Date)?
+    var onKilled: () -> Void = {}
+    var onDashboard: () -> Void = {}
+
+    var isVisible: Bool { panel.isVisible }
+
+    init(above level: NSWindow.Level) {
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: StatusPanel.width, height: 300),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = NSWindow.Level(rawValue: level.rawValue + 1)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        panel.hidesOnDeactivate = false
+        panel.isMovableByWindowBackground = true
+        panel.appearance = NSAppearance(named: .darkAqua)
+
+        let fx = NSVisualEffectView()
+        fx.material = .hudWindow
+        fx.blendingMode = .behindWindow
+        fx.state = .active
+        fx.wantsLayer = true
+        fx.layer?.cornerRadius = 14
+        fx.layer?.masksToBounds = true
+        panel.contentView = fx
+
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.documentView = content
+        scroll.autoresizingMask = [.width, .height]
+        scroll.frame = fx.bounds
+        fx.addSubview(scroll)
+    }
+
+    // MARK: 열고 닫기
+
+    func show(near pet: NSRect, snapshot s: Snapshot?) {
+        snapshot = s
+        pending = nil
+        render(force: true)
+        place(near: pet)
+        panel.alphaValue = 0
+        panel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.15; panel.animator().alphaValue = 1 }
+    }
+
+    func hide() {
+        pending = nil
+        NSAnimationContext.runAnimationGroup({ $0.duration = 0.12; panel.animator().alphaValue = 0 },
+                                             completionHandler: { [weak self] in self?.panel.orderOut(nil) })
+    }
+
+    /// 펫 머리 위에 띄움. 위에 자리가 없으면 옆/아래로, 화면 밖으로는 안 나감.
+    func place(near pet: NSRect) {
+        let size = panel.frame.size
+        let screen = NSScreen.screens.first { $0.frame.contains(CGPoint(x: pet.midX, y: pet.minY + 40)) } ?? NSScreen.main!
+        let vf = screen.visibleFrame
+        var x = pet.midX - size.width / 2
+        var y = pet.minY + Pet.baseY + Sprites.height + 50
+        if y + size.height > vf.maxY { y = vf.maxY - size.height - 8 }
+        x = min(max(x, vf.minX + 8), vf.maxX - size.width - 8)
+        y = max(y, vf.minY + 8)
+        panel.setFrameOrigin(CGPoint(x: x, y: y))
+    }
+
+    /// 새 수집 결과. 마우스가 패널 위에 있으면 줄이 밀려 잘못 누르지 않게 다시 그리지 않음.
+    func update(_ s: Snapshot) {
+        snapshot = s
+        guard isVisible else { return }
+        if panel.frame.contains(NSEvent.mouseLocation) { return }
+        render(force: false)
+    }
+
+    // MARK: kill
+
+    func ask(_ key: String) {
+        pending = key
+        pendingTimer?.invalidate()
+        pendingTimer = Timer.scheduledTimer(withTimeInterval: 6, repeats: false) { [weak self] _ in
+            guard let self, self.pending == key else { return }
+            self.pending = nil; self.render(force: true)
+        }
+        render(force: true)
+    }
+
+    func cancel() { pending = nil; render(force: true) }
+
+    func kill(_ targets: [(pid: Int32, name: String)]) {
+        pending = nil
+        var failed: [String] = []
+        for t in targets { if let err = Killer.kill9(t.pid) { failed.append("PID \(t.pid): \(err)") } }
+        let done = targets.count - failed.count
+        if failed.isEmpty {
+            toast = (targets.count == 1 ? "\(targets[0].name) (PID \(targets[0].pid)) 껐어요" : "\(done)개 껐어요", true, Date())
+        } else {
+            toast = ((done > 0 ? "\(done)개 껐고, " : "") + "실패 \(failed.count)개 · " + failed[0], false, Date())
+        }
+        render(force: true)
+        if done > 0 { onKilled() }
+    }
+
+    // MARK: 그리기
+
+    func render(force: Bool) {
+        content.subviews.forEach { $0.removeFromSuperview() }
+        let W = StatusPanel.width, pad: CGFloat = 16
+        var y: CGFloat = 14
+
+        func text(_ s: String, size: CGFloat = 12, weight: NSFont.Weight = .regular, color: NSColor = .labelColor,
+                  mono: Bool = false, x: CGFloat = pad, width: CGFloat? = nil) -> NSTextField {
+            let f = NSTextField(labelWithString: s)
+            f.font = mono ? .monospacedDigitSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight)
+            f.textColor = color
+            f.lineBreakMode = .byTruncatingTail
+            f.maximumNumberOfLines = 1
+            f.sizeToFit()
+            f.frame = NSRect(x: x, y: y, width: width ?? (W - x - pad), height: ceil(f.frame.height))
+            content.addSubview(f)
+            return f
+        }
+        func section(_ title: String, color: NSColor) {
+            y += 8
+            _ = text(title, size: 11, weight: .bold, color: color)
+            y += 18
+        }
+        /// 이름 + 정보 한 줄, 오른쪽에 kill 버튼 (누르면 그 자리에서 확인)
+        func procRow(pid: Int32, name: String, label: String? = nil, info: String, sub: String? = nil, nameWidth: CGFloat = 140) {
+            let key = "p\(pid)"
+            let rowY = y
+            if pending == key {
+                let ok = ActionButton("kill -9", danger: true) { [weak self] in self?.kill([(pid, name)]) }
+                let no = ActionButton("취소") { [weak self] in self?.cancel() }
+                ok.frame.origin = CGPoint(x: W - pad - ok.frame.width, y: rowY - 2)
+                no.frame.origin = CGPoint(x: ok.frame.minX - 4 - no.frame.width, y: rowY - 2)
+                content.addSubview(ok); content.addSubview(no)
+                _ = text("정말 끌까요? PID \(pid) \(name)", size: 12, weight: .semibold, color: .systemRed,
+                         width: no.frame.minX - pad - 6)
+            } else {
+                let can = Killer.canKill(pid)
+                let b = ActionButton("kill -9", enabled: can) { [weak self] in self?.ask(key) }
+                if !can { b.toolTip = "내 프로세스가 아니거나 이미 꺼졌어요" }
+                b.frame.origin = CGPoint(x: W - pad - b.frame.width, y: rowY - 2)
+                content.addSubview(b)
+                _ = text(label ?? name, size: 12, weight: .medium, width: nameWidth)
+                _ = text(info, size: 11, color: .secondaryLabelColor, mono: true, x: pad + nameWidth + 6,
+                         width: b.frame.minX - (pad + nameWidth + 6) - 6)
+            }
+            y += 24
+            if let sub, pending != key { y -= 6; _ = text(sub, size: 10, color: .systemRed.withAlphaComponent(0.85)); y += 18 }
+        }
+        /// 중복·고아 그룹: 그룹 제목 + "전체 kill" + 프로세스 줄 (최대 6개)
+        func groupBlock(_ g: Group, color: NSColor) {
+            let key = "g\(g.label)"
+            let targets = g.procs.map { (pid: $0.pid, name: g.name) }
+            let rowY = y
+            if pending == key {
+                let ok = ActionButton("\(g.procs.count)개 전부 kill -9", danger: true) { [weak self] in self?.kill(targets) }
+                let no = ActionButton("취소") { [weak self] in self?.cancel() }
+                ok.frame.origin = CGPoint(x: W - pad - ok.frame.width, y: rowY - 2)
+                no.frame.origin = CGPoint(x: ok.frame.minX - 4 - no.frame.width, y: rowY - 2)
+                content.addSubview(ok); content.addSubview(no)
+                _ = text("\(g.name) 전부 끌까요?", size: 12, weight: .semibold, color: .systemRed, width: no.frame.minX - pad - 6)
+            } else {
+                let b = ActionButton("전체 kill") { [weak self] in self?.ask(key) }
+                b.frame.origin = CGPoint(x: W - pad - b.frame.width, y: rowY - 2)
+                content.addSubview(b)
+                _ = text("\(g.name) ×\(g.procs.count)", size: 12, weight: .semibold, color: color, width: b.frame.minX - pad - 6)
+            }
+            y += 20
+            if !g.reason.isEmpty { _ = text(g.reason, size: 10, color: .tertiaryLabelColor); y += 16 }
+            for p in g.procs.prefix(6) {
+                let ports = p.ports.isEmpty ? "포트 없음" : ":" + p.ports.map(String.init).joined(separator: ",")
+                procRow(pid: p.pid, name: g.name, label: "  PID \(p.pid)", info: "\(ports)  \(Fmt.cpu(p.cpu))  \(Fmt.mem(p.memMB))  \(p.etime)", nameWidth: 92)
+            }
+            if g.procs.count > 6 { _ = text("  …외 \(g.procs.count - 6)개 (전체 kill로 한 번에)", size: 11, color: .tertiaryLabelColor); y += 18 }
+            y += 4
+        }
+
+        guard let s = snapshot else {
+            _ = text("살펴보는 중…", size: 13, weight: .semibold); y += 24
+            finish(height: y + 10); return
+        }
+        let r = s.report
+        let levelColor: NSColor = [NSColor.systemGreen, .systemGray, .systemYellow, .systemRed][r.level.rawValue]
+
+        // 머리: 레벨 점 + 한 줄 요약 + 닫기
+        let close = ActionButton("✕") { [weak self] in self?.hide() }
+        close.isBordered = false
+        close.frame.origin = CGPoint(x: W - pad - close.frame.width + 4, y: y - 2)
+        content.addSubview(close)
+        _ = text("●", size: 13, color: levelColor)
+        _ = text(r.level == .ok ? "다 괜찮아요" : r.headline, size: 13, weight: .bold, x: pad + 18, width: close.frame.minX - pad - 22)
+        y += 22
+        if let t = toast, Date().timeIntervalSince(t.at) < 8 {
+            _ = text((t.ok ? "✓ " : "✕ ") + t.text, size: 11, weight: .medium, color: t.ok ? .systemGreen : .systemOrange)
+            y += 18
+        }
+
+        // 전체 CPU 그래프
+        y += 4
+        let cores = Double(ProcessInfo.processInfo.activeProcessorCount)
+        let pct = Int((s.totalCPU / cores).rounded())
+        _ = text("내 프로세스 CPU \(pct)%  (코어 \(Int(cores))개 기준) · 최근 2분", size: 11, color: .secondaryLabelColor)
+        y += 16
+        let g = GraphView(frame: NSRect(x: pad, y: y, width: W - pad * 2, height: 44))
+        g.values = s.cpuHistory
+        g.color = pct >= 70 ? .systemRed : pct >= 40 ? .systemYellow : .systemGreen
+        content.addSubview(g)
+        y += 50
+
+        if !r.spikes.isEmpty {
+            section("🔥 갑자기 많이 먹는 중", color: .systemRed)
+            for sp in r.spikes {
+                let why: String
+                switch sp.kind {
+                case .cpuSpike: why = "CPU 급증"
+                case .cpuSustained: why = "CPU 계속 높음"
+                case .memSpike: why = "메모리 급증"
+                case .memHuge: why = "메모리 과다"
+                }
+                let mins = Int((Date().timeIntervalSince1970 - sp.since) / 60)
+                procRow(pid: sp.pid, name: sp.name, info: "PID \(sp.pid)  \(Fmt.cpu(sp.cpu))  \(Fmt.mem(sp.memMB))",
+                        sub: "\(why) · \(mins < 1 ? "방금" : "\(mins)분째")")
+            }
+        }
+        if !r.dupes.isEmpty {
+            section("🟡 같은 서버가 여러 개", color: .systemYellow)
+            for d in r.dupes { groupBlock(d, color: .systemYellow) }
+        }
+        if !r.orphans.isEmpty {
+            section("⚪ 주인 없는 빌드 찌꺼기", color: .systemGray)
+            for o in r.orphans { groupBlock(o, color: .labelColor) }
+        }
+
+        section("CPU 많이 쓰는 순", color: .secondaryLabelColor)
+        if s.topCPU.isEmpty { _ = text("  조용해요", size: 11, color: .tertiaryLabelColor); y += 18 }
+        for p in s.topCPU { procRow(pid: p.pid, name: p.name, info: "PID \(p.pid)  \(Fmt.cpu(p.cpu))  \(Fmt.mem(p.memMB))\(Fmt.ports(p.ports))") }
+        section("메모리 많이 쓰는 순", color: .secondaryLabelColor)
+        for p in s.topMem { procRow(pid: p.pid, name: p.name, info: "PID \(p.pid)  \(Fmt.mem(p.memMB))  \(Fmt.cpu(p.cpu))\(Fmt.ports(p.ports))") }
+
+        // 아래: 대시보드
+        y += 8
+        let dash = ActionButton("대시보드 보기") { [weak self] in self?.onDashboard() }
+        dash.frame.origin = CGPoint(x: pad, y: y)
+        content.addSubview(dash)
+        _ = text("kill -9는 바로 꺼져요 (저장 안 된 작업은 사라짐)", size: 10, color: .tertiaryLabelColor,
+                 x: dash.frame.maxX + 8)
+        y += 30
+        finish(height: y)
+    }
+
+    private func finish(height: CGFloat) {
+        let W = StatusPanel.width
+        content.frame = NSRect(x: 0, y: 0, width: W, height: height)
+        let screenH = (panel.screen ?? NSScreen.main)?.visibleFrame.height ?? 800
+        let h = min(height, screenH * 0.8)
+        // 위쪽 모서리를 기준으로 크기 조절 (패널이 아래로 자라게)
+        var f = panel.frame
+        f.origin.y += f.height - h
+        f.size = CGSize(width: W, height: h)
+        if f.minY < 8, let vf = (panel.screen ?? NSScreen.main)?.visibleFrame { f.origin.y = max(vf.minY + 8, f.minY) }
+        panel.setFrame(f, display: true)
+    }
+}
+
+enum Fmt {
+    static func cpu(_ v: Double) -> String { "\(Int(v.rounded()))%" }
+    static func mem(_ mb: Double) -> String { mb >= 1024 ? String(format: "%.1fGB", mb / 1024) : "\(Int(mb))MB" }
+    static func ports(_ p: [Int]) -> String { p.isEmpty ? "" : "  :" + p.map(String.init).joined(separator: ",") }
 }
 
 // MARK: - 앱
@@ -1522,6 +1904,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let queue = DispatchQueue(label: "devmon.collect", qos: .utility)
     var collecting = false
     var lastReport: Report?
+    var snapshot: Snapshot?
+    var cpuHistory: [Double] = []
+    var statusPanel: StatusPanel!
     var muteUntil: Date?
     var muted: Bool { (muteUntil ?? .distantPast) > Date() }
 
@@ -1535,6 +1920,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         headlineItem.isEnabled = false
         menu.addItem(headlineItem)
         menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "상태 보기", action: #selector(showPanelFromMenu), keyEquivalent: "p"))
         menu.addItem(NSMenuItem(title: "대시보드 보기", action: #selector(openDashboard), keyEquivalent: "d"))
         muteItem = NSMenuItem(title: "", action: #selector(toggleMute), keyEquivalent: "m")
         menu.addItem(muteItem)
@@ -1550,12 +1936,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet.enter(.idle, duration: 1.2)
         pet.sparkleBurst()
 
+        statusPanel = StatusPanel(above: pet.window.level)
+        statusPanel.onDashboard = { [weak self] in self?.openDashboard() }
+        statusPanel.onKilled = { [weak self] in
+            self?.pet.sparkleBurst()
+            // 꺼진 게 바로 반영되게 조금 뒤 다시 수집
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self?.collect() }
+        }
+
         schedule(1 / PetConfig.fps)
 
         let c = Timer(timeInterval: Config.sampleInterval, repeats: true) { [weak self] _ in self?.collect() }
         c.tolerance = 0.5
         RunLoop.main.add(c, forMode: .common)
         collect()
+        if ProcessInfo.processInfo.environment["DEVMON_PANEL"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { self.togglePanel() }
+        }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -1587,14 +1984,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         collecting = true
         queue.async { [weak self] in
             guard let self else { return }
-            let r = self.detector.update(Collector.collect())
+            let procs = Collector.collect()
+            let r = self.detector.update(procs)
+            let cores = Double(ProcessInfo.processInfo.activeProcessorCount) * 100
             DispatchQueue.main.async {
                 self.collecting = false
                 self.lastReport = r
+                self.cpuHistory.append(procs.reduce(0) { $0 + $1.cpu } / cores)
+                if self.cpuHistory.count > 40 { self.cpuHistory.removeFirst(self.cpuHistory.count - 40) }
+                self.pendingProcs = procs
+                // 패널용 목록은 패널이 열려 있을 때만 만듦
+                if self.statusPanel?.isVisible == true {
+                    self.snapshot = Snapshot.make(r, procs: procs, history: self.cpuHistory)
+                    self.statusPanel.update(self.snapshot!)
+                }
                 self.pet?.apply(r, muted: self.muted)
                 self.statusItem.button?.title = self.muted ? "🔕" : ["🖥", "🧹", "⚠️", "🔥"][r.level.rawValue]
             }
         }
+    }
+
+    var pendingProcs: [Proc] = []      // 패널을 열 때 바로 보여줄 마지막 수집 결과
+
+    /// 패널 열기/닫기. 열었으면 true.
+    @discardableResult
+    func togglePanel() -> Bool {
+        if statusPanel.isVisible { statusPanel.hide(); return false }
+        if let r = lastReport { snapshot = Snapshot.make(r, procs: pendingProcs, history: cpuHistory) }
+        statusPanel.show(near: pet.window.frame, snapshot: snapshot)
+        return true
+    }
+
+    @objc func showPanelFromMenu() {
+        if !statusPanel.isVisible { togglePanel() }
     }
 
     @objc func toggleMute() {
@@ -1662,6 +2084,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet.target = CGPoint(x: m.x - Pet.W / 2, y: min(max(m.y - Pet.baseY - 20, pet.area.minY), pet.area.maxY))
         pet.speed = 160
     }
+}
+
+/// 디버그용: `DevMon --render-panel out.png` → 가짜 데이터로 상태 패널을 PNG로 저장
+func renderPanel(to path: String) {
+    let now = Date().timeIntervalSince1970
+    let row = { (pid: Int32, port: [Int]) in GroupRow(pid: pid, ports: port, cpu: 0.4, memMB: 640, etime: "1:02:11") }
+    let r = Report(time: now, level: .spike, headline: "🔥 MyApiApplication CPU 312% · PID 51184",
+                   spikes: [Spike(pid: 51184, name: "MyApiApplication", kind: .cpuSpike, cpu: 312, memMB: 1800, detail: "", since: now - 40)],
+                   dupes: [Group(label: "com.example.OrderApiApplication", name: "OrderApiApplication", reason: "같은 포트 8080을 같이 씀",
+                                 procs: [row(52956, [8080]), row(53001, [8080])])],
+                   orphans: [Group(label: "ExternalJavacProcess", name: "ExternalJavacProcess", reason: "IDE 빌드가 끝났는데 남은 javac",
+                                   procs: (0..<9).map { row(60000 + Int32($0), []) })],
+                   samples: 30)
+    let top = [TopRow(pid: 51184, name: "MyApiApplication", cpu: 312, memMB: 1800, ports: [8081]),
+               TopRow(pid: 701, name: "IntelliJ IDEA", cpu: 24, memMB: 8300, ports: [63342]),
+               TopRow(pid: 812, name: "Google Chrome Helper", cpu: 9, memMB: 520, ports: [])]
+    let hist: [Double] = (0..<40).map { (i: Int) -> Double in
+        let d = Double(i)
+        return i < 30 ? 0.08 + 0.03 * sin(d) : 0.32 + 0.02 * (d - 30)
+    }
+    let s = Snapshot(report: r, topCPU: top, topMem: top.sorted { $0.memMB > $1.memMB }, totalCPU: 345, cpuHistory: hist)
+    let p = StatusPanel(above: .floating)
+    p.snapshot = s
+    p.pending = "p53001"
+    p.toast = ("ExternalJavacProcess (PID 59999) 껐어요", true, Date())
+    p.render(force: true)
+    let v = p.content
+    let bg = NSView(frame: v.bounds); bg.wantsLayer = true
+    bg.layer?.backgroundColor = NSColor(white: 0.13, alpha: 1).cgColor
+    bg.appearance = NSAppearance(named: .darkAqua)
+    v.removeFromSuperview(); bg.addSubview(v); v.frame.origin = .zero
+    let w = NSWindow(contentRect: bg.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+    w.appearance = NSAppearance(named: .darkAqua)
+    w.contentView = bg
+    guard let rep = bg.bitmapImageRepForCachingDisplay(in: bg.bounds) else { return }
+    bg.cacheDisplay(in: bg.bounds, to: rep)
+    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
 }
 
 /// 디버그용: `DevMon --render out.png` → 상태별 모습을 한 장의 PNG로 저장
@@ -1811,6 +2270,21 @@ func selfTest() -> Bool {
     for i in 0..<21 { r = d4.update([P(302, nil, mem: 200 + Double(i) * 100, age: 10, name: "boot")], now: t); t += 3 }
     check("막 뜬 프로세스는 메모리 급증 판정 안 함", r.spikes.isEmpty)
 
+    // kill -9: 1번·자기 자신은 막고, 내 프로세스는 실제로 끔
+    check("kill: PID 1 금지", !Killer.canKill(1) && Killer.kill9(1) != nil)
+    check("kill: 데브몬 자신 금지", !Killer.canKill(getpid()) && Killer.kill9(getpid()) != nil)
+    let victim = Process()
+    victim.executableURL = URL(fileURLWithPath: "/bin/sleep")
+    victim.arguments = ["60"]
+    if (try? victim.run()) != nil {
+        let pid = victim.processIdentifier
+        check("kill: 내 프로세스는 가능", Killer.canKill(pid))
+        check("kill: kill -9 성공", Killer.kill9(pid) == nil)
+        victim.waitUntilExit()
+        check("kill: 실제로 꺼짐 (SIGKILL)", victim.terminationReason == .uncaughtSignal && victim.terminationStatus == SIGKILL)
+        check("kill: 이미 꺼진 PID는 성공 처리", Killer.kill9(pid) == nil)
+    } else { check("kill: 테스트용 sleep 실행", false) }
+
     print(failed == 0 ? "\n전부 통과" : "\n실패 \(failed)개")
     return failed == 0
 }
@@ -1837,6 +2311,11 @@ if argv.contains("--dump") {
     exit(0)
 }
 
+if let i = argv.firstIndex(of: "--render-panel"), i + 1 < argv.count {
+    _ = NSApplication.shared
+    renderPanel(to: argv[i + 1])
+    exit(0)
+}
 if let i = argv.firstIndex(of: "--render"), i + 1 < argv.count {
     _ = NSApplication.shared
     renderPreview(to: argv[i + 1])

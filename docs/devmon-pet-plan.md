@@ -238,9 +238,9 @@ previews/devmon.png    README 미리보기
 
 | 단계 | 내용 | 완료 기준 |
 |---|---|---|
-| M1 | 수집과 판정을 Swift로 이식 | `DevMon --dump`로 현재 경고 목록을 JSON으로 출력. Python 프로토타입과 결과가 같음 |
-| M2 | 캐릭터와 상태 애니메이션 | 평소, 🔴, 🟡, 해결 상태가 전부 보임. `--render previews/devmon.png` |
-| M3 | 상태 패널과 kill | 패널에서 kill → 실제 종료 → 목록 갱신. 다른 uid는 버튼 꺼짐 |
+| M1 ✅ | 수집과 판정을 Swift로 이식 | `DevMon --dump`로 현재 경고 목록을 JSON으로 출력. Python 프로토타입과 결과가 같음 |
+| M2 ✅ | 캐릭터와 상태 애니메이션 | 평소, 🔴, 🟡, 해결 상태가 전부 보임. `--render previews/devmon.png` |
+| M3 ✅ | 상태 패널과 kill | 패널에서 kill → 실제 종료 → 목록 갱신. 다른 uid는 버튼 꺼짐 |
 | M4 | 급증 감지 튜닝 | `yes > /dev/null` 4개로 CPU 급증 재현 시 10초 안에 점프 시작. IntelliJ 상시 4GB는 경고 안 함 |
 | M5 | 알림, 우클릭 메뉴, 패키징 | `dist/DevMon-mac.zip` 생성. README에 펫 추가 |
 
