@@ -464,6 +464,31 @@ final class Pet {
 
     // MARK: 매 프레임
 
+    // 상태에 따라 갱신 빈도를 낮춰 CPU 절약 (움직임이 큰 상태는 풀 프레임)
+    var accum: CGFloat = 0
+    var lastOrigin = CGPoint(x: -99999, y: -99999)
+    var lastAlpha: CGFloat = -1
+
+    func update(_ dt: CGFloat) {
+        accum += dt
+        let busy = leaving || fade < 1 || !particles.isEmpty
+            || bubbleAge < Config.bubbleDuration + 0.5
+            || abs(squash - 1) > 0.005 || hypot(vel.dx, vel.dy) > 5
+        var minStep: CGFloat = 0
+        if !busy {
+            switch state {
+            case .sleep: minStep = 0.1      // 자는 중: 초당 10번
+            case .sit: minStep = 0.066    // 쉬는 중: 초당 15번
+            case .idle: minStep = 0.05     // 멈춰 있을 때: 초당 20번
+            default: break
+            }
+        }
+        guard accum >= minStep else { return }
+        let d = accum
+        accum = 0
+        tick(d)
+    }
+
     func tick(_ dt: CGFloat) {
         stateTime += dt
         clock += dt
@@ -567,9 +592,9 @@ final class Pet {
         } else if fade < 1 {
             fade = min(1, fade + dt * 2)
         }
-        window.alphaValue = fade
+        if fade != lastAlpha { window.alphaValue = fade; lastAlpha = fade }
 
-        window.setFrameOrigin(pos)
+        if pos != lastOrigin { window.setFrameOrigin(pos); lastOrigin = pos }
         view.needsDisplay = true
     }
 
@@ -629,7 +654,7 @@ final class Pet {
         pos = CGPoint(x: m.x - dragOffset.x, y: m.y - dragOffset.y)
         dragSamples.append((m, e.timestamp))
         if dragSamples.count > 6 { dragSamples.removeFirst() }
-        window.setFrameOrigin(pos)
+        window.setFrameOrigin(pos); lastOrigin = pos
     }
 
     func mouseUp(_ e: NSEvent) {
@@ -812,6 +837,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addPet()
 
         let t = Timer(timeInterval: 1 / Config.fps, repeats: true) { [weak self] _ in self?.tick() }
+        t.tolerance = 1 / Config.fps * 0.2   // 타이머 묶음 처리 허용 → 깨어나는 횟수 감소
         RunLoop.main.add(t, forMode: .common)
         timer = t
 
@@ -826,7 +852,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let now = CACurrentMediaTime()
         let dt = CGFloat(min(now - lastTick, 1 / 20))
         lastTick = now
-        pets.forEach { $0.tick(dt) }
+        pets.forEach { $0.update(dt) }
     }
 
     /// 매달 월급날(1~31일) + 주말이면 앞당기기
