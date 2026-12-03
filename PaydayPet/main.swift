@@ -12,7 +12,6 @@ enum Config {
     static let windowSize = CGSize(width: 170, height: 190)  // 펫 창 크기 (돈 떨어질 공간 + 말풍선)
     static let walkSpeed: ClosedRange<CGFloat> = 38...62     // 걷는 속도 (pt/s)
     static let maxThrow: CGFloat = 2000                      // 던지기 최대 속도
-    static let fps: Double = 30
     static let bubbleDuration: CGFloat = 4                   // 말풍선 표시 시간 (초)
     static let hopHeight: CGFloat = 20                       // 클릭했을 때 폴짝 높이
     static let hopTime: CGFloat = 0.45
@@ -176,6 +175,56 @@ enum Sprites {
         }
     }
 
+    /// 화면과 같은 색 공간으로 만들어야 Core Animation이 이미지를 바꿀 때마다 색 변환을 안 함 (CPU 절약)
+    static let displaySpace: CGColorSpace = NSScreen.main?.colorSpace?.cgColorSpace
+        ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    private static var images: [Pose: CGImage] = [:]
+
+    /// 칸끼리 살짝 겹쳐 칠하는 만큼 이미지 둘레에 두는 여백 (pt)
+    static let imagePad: CGFloat = 0.5
+
+    /// 한 프레임(포즈 × 방향)을 외곽선까지 포함해 이미지로 한 번만 그려 둠 (화면 2배 해상도).
+    /// 예전 drawRect와 똑같이 칸마다 0.25pt씩 겹쳐 칠해서 선 굵기가 그대로임.
+    static func image(_ p: Pose) -> CGImage {
+        if let img = images[p] { return img }
+        let g = frame(p)
+        let scale: CGFloat = 2, px = Config.px
+        let ctx = CGContext(data: nil, width: Int((width + imagePad * 2) * scale), height: Int((height + imagePad * 2) * scale),
+                            bitsPerComponent: 8, bytesPerRow: 0,
+                            space: displaySpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: imagePad, y: imagePad)
+        ctx.setShouldAntialias(false)
+        for r in 0..<rows {
+            for c in 0..<cols {
+                guard let col = color(g[r][c]) else { continue }
+                ctx.setFillColor(col.cgColor)
+                ctx.fill(CGRect(x: CGFloat(c) * px, y: CGFloat(rows - 1 - r) * px, width: px, height: px)
+                    .insetBy(dx: -0.25, dy: -0.25))
+            }
+        }
+        let img = ctx.makeImage()!
+        images[p] = img
+        return img
+    }
+
+    /// 파티클 스프라이트 이미지 (1칸 = 4px, 화면에선 1칸 = 2pt)
+    static let particlePx = 4
+    static func particleImage(_ sprite: [String], _ palette: [Character: NSColor]) -> CGImage {
+        let px = particlePx, w = sprite[0].count, h = sprite.count
+        let ctx = CGContext(data: nil, width: w * px, height: h * px, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: displaySpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        for (r, line) in sprite.enumerated() {
+            for (c, ch) in line.enumerated() {
+                guard let col = palette[ch] else { continue }
+                ctx.setFillColor(col.cgColor)
+                ctx.fill(CGRect(x: c * px, y: (h - 1 - r) * px, width: px, height: px))
+            }
+        }
+        return ctx.makeImage()!
+    }
+
     // 파티클
     static let heart = ["XX.XX", "XXXXX", "XXXXX", ".XXX.", "..X.."]
     static let zzz = ["XXXX", "..X.", ".X..", "XXXX"]
@@ -185,6 +234,13 @@ enum Sprites {
 
     static let coinPalette: [Character: NSColor] = ["o": hex(0xB07A14), "X": hex(0xFFD54A), "h": hex(0xFFF3B0)]
     static let billPalette: [Character: NSColor] = ["o": hex(0x2C5530), "X": hex(0x9CCB86), "h": hex(0xD7EDC8)]
+
+    // 파티클 이미지는 시작할 때 한 번만 만듦 (매 프레임 hex()/NSColor 생성 없음)
+    static let coinImage = particleImage(coin, coinPalette)
+    static let billImage = particleImage(miniBill, billPalette)
+    static let heartImage = particleImage(heart, ["X": hex(0xFF5C8A)])
+    static let zzzImage = particleImage(zzz, ["X": hex(0x7A8CA8)])
+    static let sparkleImage = particleImage(sparkle, ["X": hex(0xFFD54A)])
 }
 
 func hex(_ v: Int) -> NSColor {
@@ -211,6 +267,7 @@ enum Payday {
     static func save(day: Int, advanceOnWeekend: Bool) {
         UserDefaults.standard.set(day, forKey: dayKey)
         UserDefaults.standard.set(advanceOnWeekend, forKey: advanceKey)
+        invalidateCache()
     }
 
     static var cal: Calendar { Calendar.current }
@@ -242,6 +299,15 @@ enum Payday {
     }
 
     static var isToday: Bool { daysLeft() == 0 }
+
+    /// 매 프레임 달력 계산을 피하려고 30초 동안 기억
+    private static var todayCache: (value: Bool, at: CFTimeInterval) = (false, -100)
+    static var isTodayCached: Bool {
+        let now = CACurrentMediaTime()
+        if now - todayCache.at > 30 { todayCache = (isToday, now) }
+        return todayCache.value
+    }
+    static func invalidateCache() { todayCache.at = -100 }
 
     /// 말풍선 (윗줄, 큰 글씨)
     static func text(now: Date = Date()) -> (String, String) {
@@ -314,24 +380,27 @@ func makeBubble(small: String, big: String, line: NSColor, bigColor: NSColor, ma
 }
 
 struct Particle {
-    var sprite: [String]
+    var image: CGImage          // 미리 그려 둔 스프라이트 이미지
     var pos: CGPoint
     var vel: CGVector
     var age: CGFloat = 0
     var life: CGFloat
-    var palette: [Character: NSColor]
     var scale: CGFloat
     var gravity: CGFloat = 0   // 아래로 떨어지는 힘
     var sway: CGFloat = 0      // 지폐처럼 좌우로 살랑살랑
     var swaySeed: CGFloat = .random(in: 0...6)
     var bobs = true            // 걸음 들썩임을 따라갈지
+
+    /// 화면에서의 크기 (pt)
+    var size: CGSize {
+        CGSize(width: CGFloat(image.width / Sprites.particlePx) * scale, height: CGFloat(image.height / Sprites.particlePx) * scale)
+    }
 }
 
 // MARK: - 펫 뷰
 
 final class PetView: NSView {
     weak var pet: Pet?
-    override func draw(_ dirtyRect: NSRect) { pet?.draw(in: bounds) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) { pet?.mouseDown(event) }
     override func mouseDragged(with event: NSEvent) { pet?.mouseDragged(event) }
@@ -374,6 +443,7 @@ final class Pet {
     var dragSamples: [(CGPoint, TimeInterval)] = []
 
     var onRemove: ((Pet) -> Void)?
+    var onWake: (() -> Void)?     // 클릭·드래그 등으로 빠른 갱신이 필요할 때 앱 타이머를 바로 당김
 
     static var W: CGFloat { Config.windowSize.width }
     static var H: CGFloat { Config.windowSize.height }
@@ -393,7 +463,9 @@ final class Pet {
         window.alphaValue = 0
 
         view = PetView(frame: NSRect(origin: .zero, size: Config.windowSize))
+        view.wantsLayer = true
         window.contentView = view
+        setupLayers()
         view.pet = self
         dir = Bool.random() ? 1 : -1
         window.orderFrontRegardless()
@@ -422,7 +494,14 @@ final class Pet {
         return CGRect(x: vf.minX - side, y: minY, width: vf.width - W + side * 2, height: max(10, maxY - minY))
     }
 
-    var area: CGRect { Pet.area(of: currentScreen) }
+    // 화면 영역은 1초에 한 번만 다시 계산 (매 프레임 NSScreen 조회 안 함)
+    private var areaCache: (rect: CGRect, at: CGFloat) = (.zero, -10)
+    var area: CGRect {
+        if clock - areaCache.at > 1 || clock < areaCache.at || state == .dragged {
+            areaCache = (Pet.area(of: currentScreen), clock)
+        }
+        return areaCache.rect
+    }
 
     func randomTarget() -> CGPoint {
         let a = area
@@ -464,30 +543,26 @@ final class Pet {
 
     // MARK: 매 프레임
 
-    // 상태에 따라 갱신 빈도를 낮춰 CPU 절약 (움직임이 큰 상태는 풀 프레임)
-    var accum: CGFloat = 0
     var lastOrigin = CGPoint(x: -99999, y: -99999)
     var lastAlpha: CGFloat = -1
 
-    func update(_ dt: CGFloat) {
-        accum += dt
-        let busy = leaving || fade < 1 || !particles.isEmpty
-            || bubbleAge < Config.bubbleDuration + 0.5
-            || abs(squash - 1) > 0.005 || hypot(vel.dx, vel.dy) > 5
-        var minStep: CGFloat = 0
-        if !busy {
-            switch state {
-            case .sleep: minStep = 0.1      // 자는 중: 초당 10번
-            case .sit: minStep = 0.066    // 쉬는 중: 초당 15번
-            case .idle: minStep = 0.05     // 멈춰 있을 때: 초당 20번
-            default: break
-            }
+    /// 지금 상태에 필요한 갱신 간격 (초). 앱 타이머가 이 값으로 다시 맞춰짐 → 가만히 있을 땐 거의 안 깨어남.
+    var frameInterval: Double {
+        let fast = leaving || fade < 1 || hopT >= 0 || abs(squash - 1) > 0.01
+            || state == .dragged || state == .glide || bubbleAge < 0.2
+            || particles.contains { hypot($0.vel.dx, $0.vel.dy) > 60 }
+        if fast { return 1.0 / 30 }
+        if particles.contains(where: { $0.gravity > 0 }) { return 1.0 / 20 }   // 걸으며 흘린 동전
+        let calm = particles.isEmpty && bubbleAge > Config.bubbleDuration
+        switch state {
+        case .walk: return 1.0 / 15                       // 픽셀 펫은 초당 15번이면 충분히 자연스러움
+        case .idle: return calm ? 1.0 / 10 : 1.0 / 15
+        case .sit, .sleep: return calm ? 1.0 / 4 : 1.0 / 10
+        default: return 1.0 / 30
         }
-        guard accum >= minStep else { return }
-        let d = accum
-        accum = 0
-        tick(d)
     }
+
+    func update(_ dt: CGFloat) { tick(dt) }
 
     func tick(_ dt: CGFloat) {
         stateTime += dt
@@ -515,7 +590,7 @@ final class Pet {
                 zzzTimer -= dt
                 if zzzTimer <= 0 {
                     zzzTimer = 1.2
-                    spawn(Sprites.zzz, color: hex(0x7A8CA8), scale: 2,
+                    spawn(Sprites.zzzImage, scale: 2,
                           at: CGPoint(x: Pet.W / 2 + 26, y: Pet.baseY + 30), vel: CGVector(dx: 8, dy: 20), life: 2.2)
                 }
             }
@@ -546,7 +621,7 @@ final class Pet {
         // 돈 흘리기: 걸을 때 가끔 동전 하나, 월급날엔 계속 우수수
         dripTimer -= dt
         if dripTimer <= 0 {
-            if Payday.isToday && state != .sleep {
+            if Payday.isTodayCached && state != .sleep {
                 dropMoney(count: 2)
                 dripTimer = 0.4
             } else if state == .walk {
@@ -595,7 +670,7 @@ final class Pet {
         if fade != lastAlpha { window.alphaValue = fade; lastAlpha = fade }
 
         if pos != lastOrigin { window.setFrameOrigin(pos); lastOrigin = pos }
-        view.needsDisplay = true
+        syncLayers()
     }
 
     /// 돈이 떨어짐. 지폐가 움직이는 만큼 반대로 보정해서 화면에서는 똑바로 떨어져 보임.
@@ -603,12 +678,11 @@ final class Pet {
         for _ in 0..<count {
             let isBill = Double.random(in: 0..<1) < billChance
             var p = Particle(
-                sprite: isBill ? Sprites.miniBill : Sprites.coin,
+                image: isBill ? Sprites.billImage : Sprites.coinImage,
                 pos: CGPoint(x: Pet.W / 2 - 6 + .random(in: -24...24), y: Pet.baseY + (burst ? 24 : 8)),
                 vel: CGVector(dx: -vel.dx + (burst ? .random(in: -80...80) : .random(in: -12...12)),
                               dy: -vel.dy + (burst ? .random(in: 110...230) : .random(in: -10...20))),
                 life: burst ? 1.5 : 1.2,
-                palette: isBill ? Sprites.billPalette : Sprites.coinPalette,
                 scale: 2,
                 gravity: isBill ? 240 : 500)
             p.sway = isBill ? 36 : 0
@@ -623,14 +697,14 @@ final class Pet {
         if abs(mx) > 30 { dir = mx > 0 ? 1 : -1 }
     }
 
-    func spawn(_ sprite: [String], color: NSColor, scale: CGFloat, at p: CGPoint, vel: CGVector, life: CGFloat) {
-        particles.append(Particle(sprite: sprite, pos: p, vel: vel, life: life, palette: ["X": color], scale: scale))
+    func spawn(_ image: CGImage, scale: CGFloat, at p: CGPoint, vel: CGVector, life: CGFloat) {
+        particles.append(Particle(image: image, pos: p, vel: vel, life: life, scale: scale))
     }
 
     func sparkleBurst() {
         for i in 0..<8 {
             let ang = CGFloat(i) / 8 * .pi * 2
-            spawn(Sprites.sparkle, color: hex(0xFFD54A), scale: 2,
+            spawn(Sprites.sparkleImage, scale: 2,
                   at: CGPoint(x: Pet.W / 2 - 5 + cos(ang) * 24, y: Pet.baseY + 18 + sin(ang) * 16),
                   vel: CGVector(dx: cos(ang) * 45, dy: sin(ang) * 35), life: 0.9)
         }
@@ -643,6 +717,7 @@ final class Pet {
         dragOffset = CGPoint(x: m.x - pos.x, y: m.y - pos.y)
         dragStart = m
         dragSamples = [(m, e.timestamp)]
+        onWake?()
     }
 
     func mouseDragged(_ e: NSEvent) {
@@ -671,6 +746,7 @@ final class Pet {
         } else {
             poke()
         }
+        onWake?()
     }
 
     /// 클릭: 하트 + 폴짝 + 돈 우수수 + 월급 D-day 말풍선
@@ -684,7 +760,7 @@ final class Pet {
         faceMouse()
         dropMoney(count: Payday.isToday ? 22 : 12, billChance: 0.4, burst: true)
         for i in 0..<3 {
-            spawn(Sprites.heart, color: hex(0xFF5C8A), scale: 2,
+            spawn(Sprites.heartImage, scale: 2,
                   at: CGPoint(x: Pet.W / 2 - 5 + CGFloat(i - 1) * 20, y: Pet.baseY + Sprites.height - 4),
                   vel: CGVector(dx: CGFloat(i - 1) * 18, dy: .random(in: 28...40)), life: 1.2)
         }
@@ -695,13 +771,13 @@ final class Pet {
         let target = MenuTarget(pet: self)
         let items = [
             NSMenuItem(title: state == .sleep ? "깨우기" : "재우기", action: #selector(MenuTarget.toggleSleep(_:)), keyEquivalent: ""),
-            NSMenuItem(title: "통장으로 보내기", action: #selector(MenuTarget.remove(_:)), keyEquivalent: ""),
+            NSMenuItem(title: "통장으로 보내기 (삭제)", action: #selector(MenuTarget.remove(_:)), keyEquivalent: ""),
         ]
         for item in items { item.target = target; item.representedObject = target; menu.addItem(item) }
         NSMenu.popUpContextMenu(menu, with: e, for: v)
     }
 
-    func leave() { leaving = true; sparkleBurst() }
+    func leave() { leaving = true; sparkleBurst(); onWake?() }
     func close() { window.orderOut(nil); window.close() }
 
     // MARK: 그리기
@@ -732,69 +808,144 @@ final class Pet {
         return (4 * Config.hopHeight * t * (1 - t)).rounded()
     }
 
+    // MARK: 레이어 (실제 화면 그리기)
+
+    let bodyLayer = CALayer(), bubbleLayer = CALayer()
+    var particleLayers: [CALayer] = []
+    var shownPose: Sprites.Pose?
+    var shownBubble: CGImage?
+
+    static let noActions: [String: CAAction] = ["position": NSNull(), "bounds": NSNull(), "contents": NSNull(),
+                                                "transform": NSNull(), "opacity": NSNull(), "hidden": NSNull()]
+
+    func setupLayers() {
+        guard let root = view.layer else { return }
+        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        for l in [bodyLayer, bubbleLayer] {
+            l.contentsScale = scale
+            l.magnificationFilter = .nearest
+            l.actions = Pet.noActions
+            root.addSublayer(l)
+        }
+        // 이미지 둘레 여백만큼 키우고, 기준점은 원래 스프라이트의 아래 가운데
+        let pad = Sprites.imagePad
+        bodyLayer.bounds = CGRect(x: 0, y: 0, width: Sprites.width + pad * 2, height: Sprites.height + pad * 2)
+        bodyLayer.anchorPoint = CGPoint(x: 0.5, y: pad / (Sprites.height + pad * 2))
+        bubbleLayer.anchorPoint = CGPoint(x: 0.5, y: 0)
+        bubbleLayer.magnificationFilter = .linear
+        bubbleLayer.isHidden = true
+    }
+
+    /// 매 프레임: 바뀐 것만 레이어에 반영 (픽셀을 다시 칠하지 않음 → CPU 거의 안 씀)
+    func syncLayers() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let sy = Pet.baseY + hopY
+
+        let pose = currentPose
+        if pose != shownPose { bodyLayer.contents = Sprites.image(pose); shownPose = pose }
+        let sx = ((Pet.W - Sprites.width) / 2).rounded()
+        let bodyPos = CGPoint(x: sx + Sprites.width / 2, y: sy)
+        if bodyLayer.position != bodyPos { bodyLayer.position = bodyPos }
+        let t = CATransform3DScale(CATransform3DMakeRotation(tilt, 0, 0, 1), squash, 1 / squash, 1)
+        if !CATransform3DEqualToTransform(bodyLayer.transform, t) { bodyLayer.transform = t }
+        // 예전처럼 기울어졌을 때만 부드럽게 (setShouldAntialias(tilt > 0.02)와 같은 효과)
+        let filter: CALayerContentsFilter = tilt.magnitude > 0.02 ? .linear : .nearest
+        if bodyLayer.magnificationFilter != filter { bodyLayer.magnificationFilter = filter; bodyLayer.minificationFilter = filter }
+
+        // 파티클: 레이어를 재사용 (말풍선 아래에 깔림)
+        while particleLayers.count < particles.count {
+            let l = CALayer()
+            l.magnificationFilter = .nearest
+            l.anchorPoint = .zero
+            l.actions = Pet.noActions
+            view.layer?.insertSublayer(l, below: bubbleLayer)
+            particleLayers.append(l)
+        }
+        for (i, l) in particleLayers.enumerated() {
+            guard i < particles.count else {
+                if !l.isHidden { l.isHidden = true; l.contents = nil }
+                continue
+            }
+            let p = particles[i]
+            if l.contents as! CGImage? !== p.image {
+                l.contents = p.image
+                l.bounds = CGRect(origin: .zero, size: p.size)
+            }
+            l.isHidden = false
+            l.position = CGPoint(x: p.pos.x.rounded(), y: p.pos.y.rounded())
+            l.opacity = Float(max(0, min(1, (p.life - p.age) / 0.4)))   // 마지막 0.4초 동안 사라짐
+        }
+
+        let showBubble = bubbleAge < Config.bubbleDuration
+        if bubbleLayer.isHidden == showBubble { bubbleLayer.isHidden = !showBubble }
+        if showBubble, let art = currentBubble() {
+            if shownBubble !== art.image {
+                bubbleLayer.contents = art.image
+                bubbleLayer.bounds = CGRect(origin: .zero, size: art.size)
+                shownBubble = art.image
+            }
+            let popIn = min(1, bubbleAge / 0.15)
+            let fadeOut = min(1, (Config.bubbleDuration - bubbleAge) / 0.3)
+            bubbleLayer.opacity = Float(max(0, min(popIn, fadeOut)))
+            let sc = 0.7 + 0.3 * popIn
+            bubbleLayer.transform = CATransform3DMakeScale(sc, sc, 1)
+            let cx = Pet.W / 2
+            bubbleLayer.position = CGPoint(x: (cx - art.size.width / 2).rounded() + art.size.width / 2,
+                                           y: sy + Sprites.height + 2)
+        }
+        CATransaction.commit()
+    }
+
+    /// 말풍선 이미지 (클릭할 때 한 번만 그림 — 글자가 바뀔 때만 다시 그림)
+    func currentBubble() -> BubbleArt? {
+        if bubbleArt == nil {
+            let (small, big) = Payday.text()
+            bubbleArt = makeBubble(small: small, big: big, line: hex(0x2C5530), bigColor: hex(0x2F8A3A), maxWidth: Pet.W - 4)
+        }
+        return bubbleArt
+    }
+
+    // MARK: 그리기 (미리보기 PNG용 — 같은 캐시 이미지를 씀)
+
     func draw(in rect: CGRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let px = Config.px
         let sx = ((rect.width - Sprites.width) / 2).rounded()
         let sy = Pet.baseY + hopY
 
-        let g = Sprites.frame(currentPose)
-
         ctx.saveGState()
+        ctx.interpolationQuality = .none
         ctx.translateBy(x: sx + Sprites.width / 2, y: sy)
         ctx.rotate(by: tilt)
         ctx.scaleBy(x: squash, y: 1 / squash)
         ctx.translateBy(x: -Sprites.width / 2, y: 0)
-        ctx.setShouldAntialias(tilt.magnitude > 0.02)
-        for r in 0..<Sprites.rows {
-            for c in 0..<Sprites.cols {
-                guard let col = Sprites.color(g[r][c]) else { continue }
-                col.setFill()
-                ctx.fill(CGRect(x: CGFloat(c) * px, y: CGFloat(Sprites.rows - 1 - r) * px, width: px, height: px)
-                    .insetBy(dx: -0.25, dy: -0.25))
-            }
-        }
+        let pad = Sprites.imagePad
+        ctx.draw(Sprites.image(currentPose), in: CGRect(x: -pad, y: -pad, width: Sprites.width + pad * 2, height: Sprites.height + pad * 2))
         ctx.restoreGState()
-        ctx.setShouldAntialias(false)
 
-        for p in particles { drawParticle(ctx, p) }
-
-        if bubbleAge < Config.bubbleDuration {
-            drawBubble(ctx, rect: rect, bottom: sy + Sprites.height + 2)
-        }
-    }
-
-    func drawParticle(_ ctx: CGContext, _ p: Particle) {
-        let a = max(0, min(1, (p.life - p.age) / 0.4))   // 마지막 0.4초 동안 사라짐
-        let s = p.scale, h = CGFloat(p.sprite.count)
-        for (r, line) in p.sprite.enumerated() {
-            for (c, ch) in line.enumerated() {
-                guard let col = p.palette[ch] else { continue }
-                col.withAlphaComponent(a).setFill()
-                ctx.fill(CGRect(x: (p.pos.x + CGFloat(c) * s).rounded(), y: (p.pos.y + (h - 1 - CGFloat(r)) * s).rounded(), width: s, height: s))
-            }
-        }
-    }
-
-    /// 픽셀 말풍선 (클릭할 때 한 번만 그려 둔 이미지를 띄움)
-    func drawBubble(_ ctx: CGContext, rect: CGRect, bottom: CGFloat) {
-        if bubbleArt == nil {
-            let (small, big) = Payday.text()
-            bubbleArt = makeBubble(small: small, big: big, line: hex(0x2C5530), bigColor: hex(0x2F8A3A), maxWidth: rect.width - 4)
-        }
-        guard let art = bubbleArt else { return }
-        let popIn = min(1, bubbleAge / 0.15)
-        let fadeOut = min(1, (Config.bubbleDuration - bubbleAge) / 0.3)
-        let scale = 0.7 + 0.3 * popIn
-        let cx = rect.midX
         ctx.saveGState()
-        ctx.setAlpha(max(0, min(popIn, fadeOut)))
-        ctx.translateBy(x: cx, y: bottom)
-        ctx.scaleBy(x: scale, y: scale)
-        ctx.translateBy(x: -cx, y: -bottom)
-        ctx.interpolationQuality = .high
-        ctx.draw(art.image, in: CGRect(x: (cx - art.size.width / 2).rounded(), y: bottom, width: art.size.width, height: art.size.height))
+        ctx.interpolationQuality = .none
+        for p in particles {
+            ctx.setAlpha(max(0, min(1, (p.life - p.age) / 0.4)))
+            ctx.draw(p.image, in: CGRect(origin: CGPoint(x: p.pos.x.rounded(), y: p.pos.y.rounded()), size: p.size))
+        }
         ctx.restoreGState()
+
+        if bubbleAge < Config.bubbleDuration, let art = currentBubble() {
+            let bottom = sy + Sprites.height + 2
+            let popIn = min(1, bubbleAge / 0.15)
+            let fadeOut = min(1, (Config.bubbleDuration - bubbleAge) / 0.3)
+            let scale = 0.7 + 0.3 * popIn
+            let cx = rect.midX
+            ctx.saveGState()
+            ctx.setAlpha(max(0, min(popIn, fadeOut)))
+            ctx.translateBy(x: cx, y: bottom)
+            ctx.scaleBy(x: scale, y: scale)
+            ctx.translateBy(x: -cx, y: -bottom)
+            ctx.interpolationQuality = .high
+            ctx.draw(art.image, in: CGRect(x: (cx - art.size.width / 2).rounded(), y: bottom, width: art.size.width, height: art.size.height))
+            ctx.restoreGState()
+        }
     }
 }
 
@@ -804,6 +955,7 @@ final class MenuTarget: NSObject {
     @objc func toggleSleep(_ sender: Any?) {
         guard let pet else { return }
         if pet.state == .sleep { pet.enter(.idle, duration: 1) } else { pet.enter(.sleep, duration: 60) }
+        pet.onWake?()
     }
     @objc func remove(_ sender: Any?) { pet?.leave() }
 }
@@ -836,10 +988,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         addPet()
 
-        let t = Timer(timeInterval: 1 / Config.fps, repeats: true) { [weak self] _ in self?.tick() }
-        t.tolerance = 1 / Config.fps * 0.2   // 타이머 묶음 처리 허용 → 깨어나는 횟수 감소
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+        schedule(1.0 / 30)
 
         if !Payday.isConfigured {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.setPayday() }
@@ -850,9 +999,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func tick() {
         let now = CACurrentMediaTime()
-        let dt = CGFloat(min(now - lastTick, 1 / 20))
+        let dt = CGFloat(min(now - lastTick, 0.3))
         lastTick = now
-        pets.forEach { $0.update(dt) }
+        for p in pets { p.update(dt) }
+        // 펫 상태에 맞춰 타이머 간격 조정 (가장 바쁜 펫 기준)
+        var want = 0.5
+        for p in pets { want = min(want, p.frameInterval) }
+        if abs((timer?.timeInterval ?? 0) - want) > 0.001 { schedule(want) }
+    }
+
+    func schedule(_ interval: Double) {
+        timer?.invalidate()
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
+        t.tolerance = interval * 0.25        // 타이머 묶음 처리 허용 → 깨어나는 횟수 감소
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    /// 클릭·드래그 직후: 느린 간격으로 자고 있던 타이머를 바로 빠르게
+    func wake() {
+        if (timer?.timeInterval ?? 1) > 1.0 / 30 + 0.001 { tick() }
     }
 
     /// 매달 월급날(1~31일) + 주말이면 앞당기기
@@ -893,6 +1059,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet.enter(.idle, duration: 1.2)
         pet.sparkleBurst()
         pet.onRemove = { [weak self] p in self?.pets.removeAll { $0 === p } }
+        pet.onWake = { [weak self] in self?.wake() }
         pets.append(pet)
     }
 
@@ -904,6 +1071,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             p.target = CGPoint(x: m.x - Pet.W / 2 + .random(in: -70...70), y: m.y - Pet.baseY - 20 + .random(in: -30...30))
             p.speed = 140
         }
+        wake()
     }
 }
 
