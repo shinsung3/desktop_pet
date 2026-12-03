@@ -242,7 +242,7 @@ previews/devmon.png    README 미리보기
 | M2 ✅ | 캐릭터와 상태 애니메이션 | 평소, 🔴, 🟡, 해결 상태가 전부 보임. `--render previews/devmon.png` |
 | M3 ✅ | 상태 패널과 kill | 패널에서 kill → 실제 종료 → 목록 갱신. 다른 uid는 버튼 꺼짐 |
 | M4 ✅ | 급증 감지 튜닝 | 쉬던 프로세스가 코어 1개를 꽉 쓰면 약 9초 안에 🔴 (95% × 3번). 빌드 도구(Gradle·javac)는 급증 제외, 10분 넘게 계속일 때만. 코어 1개 5분 계속이면 🔴. IntelliJ 상시 8GB는 경고 안 함 (16GB부터) |
-| M5 | 알림, 우클릭 메뉴, 패키징 | `dist/DevMon-mac.zip` 생성. README에 펫 추가 |
+| M5 ✅ | 알림, 우클릭 메뉴, 패키징 | `dist/DevMon-mac.zip` 생성. README에 펫 추가 |
 
 ### 테스트 방법
 

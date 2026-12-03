@@ -1,4 +1,5 @@
 import AppKit
+import UserNotifications
 
 // 데브몬: 개발 PC 프로세스 감시 펫
 // CPU·메모리를 갑자기 많이 먹는 프로세스를 찾아 PID를 알려주고 kill -9 할 수 있게 해 줌.
@@ -1933,6 +1934,86 @@ enum Fmt {
     static func ports(_ p: [Int]) -> String { p.isEmpty ? "" : "  :" + p.map(String.init).joined(separator: ",") }
 }
 
+// MARK: - 알림 (🔴 경고가 새로 생길 때 한 번)
+
+final class Notifier: NSObject, UNUserNotificationCenterDelegate {
+    static let enabledKey = "notifyEnabled"
+    static let repeatAfter: Double = 30 * 60       // 같은 프로세스·같은 경고는 30분에 한 번만
+
+    var enabled: Bool {
+        get { UserDefaults.standard.object(forKey: Notifier.enabledKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: Notifier.enabledKey) }
+    }
+    var onClick: () -> Void = {}
+    private var sent: [String: Double] = [:]
+    private var allowed: Bool?                       // nil: 아직 모름, false: 시스템 알림 못 씀 → osascript
+    private var center: UNUserNotificationCenter? { Bundle.main.bundleIdentifier == nil ? nil : .current() }
+
+    func setup() {
+        guard let center else { allowed = false; return }
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound]) { ok, err in
+            Notifier.log("알림 권한 \(ok) \(err.map { "\($0)" } ?? "")")
+            DispatchQueue.main.async { self.allowed = ok }
+        }
+    }
+
+    /// 새 🔴 경고가 있으면 알림 하나 (한 번에 여러 개 생겨도 가장 심한 것 하나만)
+    func check(_ r: Report, muted: Bool) {
+        guard enabled, !muted else { return }
+        let now = Date().timeIntervalSince1970
+        for (k, t) in sent where now - t > Notifier.repeatAfter { sent.removeValue(forKey: k) }
+        guard let sp = r.spikes.first(where: { sent["\($0.pid):\($0.kind.rawValue)"] == nil }) else { return }
+        for s in r.spikes { sent["\(s.pid):\(s.kind.rawValue)"] = now }   // 같이 생긴 건 묶어서 한 번
+        let what: String
+        switch sp.kind {
+        case .cpuSpike: what = "CPU 급증"
+        case .cpuSustained: what = "CPU 계속 높음"
+        case .memSpike: what = "메모리 급증"
+        case .memHuge: what = "메모리 과다"
+        }
+        let more = r.spikes.count > 1 ? " 외 \(r.spikes.count - 1)개" : ""
+        post(title: "데브몬: \(what)", body: "\(sp.detail)\(more)\n눌러서 확인하고 끌 수 있어요")
+    }
+
+    static func log(_ s: String) {
+        guard ProcessInfo.processInfo.environment["DEVMON_DEBUG"] != nil else { return }
+        FileHandle.standardError.write("[devmon] \(s)\n".data(using: .utf8)!)
+    }
+
+    private func post(title: String, body: String) {
+        Notifier.log("알림 보냄 allowed=\(String(describing: allowed)) \(title) / \(body)")
+        guard allowed != false, let center else { return fallback(title, body) }
+        let c = UNMutableNotificationContent()
+        c.title = title
+        c.body = body
+        c.sound = .default
+        center.add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil)) { err in
+            if let err { Notifier.log("알림 실패 \(err) → osascript"); DispatchQueue.main.async { self.fallback(title, body) } }
+        }
+    }
+
+    /// 서명 없는 앱이라 시스템 알림이 막혔을 때: osascript로 띄움 (클릭해도 패널은 안 열림)
+    private func fallback(_ title: String, _ body: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
+                       "-e", "end run", title, body.replacingOccurrences(of: "\n", with: " · ")]
+        try? p.run()
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .sound])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler done: @escaping () -> Void) {
+        DispatchQueue.main.async { self.onClick() }
+        done()
+    }
+}
+
 // MARK: - 앱
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -1951,6 +2032,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var snapshot: Snapshot?
     var cpuHistory: [Double] = []
     var statusPanel: StatusPanel!
+    let notifier = Notifier()
+    var notifyItem: NSMenuItem!
     var muteUntil: Date?
     var muted: Bool { (muteUntil ?? .distantPast) > Date() }
 
@@ -1968,6 +2051,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: "대시보드 보기", action: #selector(openDashboard), keyEquivalent: "d"))
         muteItem = NSMenuItem(title: "", action: #selector(toggleMute), keyEquivalent: "m")
         menu.addItem(muteItem)
+        notifyItem = NSMenuItem(title: "알림 받기", action: #selector(toggleNotify), keyEquivalent: "")
+        menu.addItem(notifyItem)
         menu.addItem(NSMenuItem(title: "불러오기", action: #selector(summon), keyEquivalent: "s"))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
@@ -1980,6 +2065,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet.enter(.idle, duration: 1.2)
         pet.sparkleBurst()
 
+        notifier.onClick = { [weak self] in self?.showPanelFromMenu() }
+        notifier.setup()
         statusPanel = StatusPanel(above: pet.window.level)
         statusPanel.onDashboard = { [weak self] in self?.openDashboard() }
         statusPanel.onKilled = { [weak self] in
@@ -2002,6 +2089,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         headlineItem.title = lastReport?.headline ?? "살펴보는 중…"
         muteItem.title = muted ? "경고 다시 켜기" : "경고 \(Int(PetConfig.muteMinutes))분 끄기"
+        notifyItem.state = notifier.enabled ? .on : .off
     }
 
     func tick() {
@@ -2043,6 +2131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.statusPanel.update(self.snapshot!)
                 }
                 self.pet?.apply(r, muted: self.muted)
+                self.notifier.check(r, muted: self.muted)
                 self.statusItem.button?.title = self.muted ? "🔕" : ["🖥", "🧹", "⚠️", "🔥"][r.level.rawValue]
             }
         }
@@ -2058,6 +2147,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusPanel.show(near: pet.window.frame, snapshot: snapshot)
         return true
     }
+
+    @objc func toggleNotify() { notifier.enabled.toggle() }
 
     @objc func showPanelFromMenu() {
         if !statusPanel.isVisible { togglePanel() }

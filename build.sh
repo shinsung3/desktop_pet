@@ -30,6 +30,19 @@ build_app() {
     mkdir -p "$app/Contents/Resources"
     cp "$res" "$app/Contents/Resources/"
   done
+  # 앱 아이콘: 펫 폴더에 AppIcon.png(1024px)가 있으면 .icns로 만들어 넣음 (알림·Finder에 보임)
+  local icon_key=""
+  if [[ -f "$src/AppIcon.png" ]]; then
+    local iconset=$(mktemp -d)/AppIcon.iconset
+    mkdir -p "$iconset" "$app/Contents/Resources"
+    for sz in 16 32 128 256 512; do
+      sips -z $sz $sz "$src/AppIcon.png" --out "$iconset/icon_${sz}x${sz}.png" >/dev/null
+      sips -z $((sz*2)) $((sz*2)) "$src/AppIcon.png" --out "$iconset/icon_${sz}x${sz}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
+    rm -rf "$(dirname "$iconset")"
+    icon_key="<key>CFBundleIconFile</key><string>AppIcon</string>"
+  fi
   cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -45,6 +58,7 @@ build_app() {
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  $icon_key
 </dict>
 </plist>
 EOF
