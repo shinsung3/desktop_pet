@@ -1,17 +1,21 @@
-# Desktop Pet 🦌✈️
+# Desktop Pet 🦌✈️💰
 
-맥 화면 위를 자유롭게 날아다니는 픽셀 펫 2마리입니다. 두 펫은 **서로 다른 앱**이라 하나만 켜도 되고, 둘 다 같이 켜도 됩니다.
+맥 화면 위를 자유롭게 날아다니는 픽셀 펫 3마리입니다. 펫마다 **서로 다른 앱**이라 원하는 것만 켜도 되고, 다 같이 켜도 됩니다.
 
 | 펫 | 하는 일 | 메뉴바 아이콘 |
 |---|---|---|
 | **루돌프** (`Rudolph`) | 크리스마스 전용. 클릭하면 크리스마스 D-day | 🦌 |
 | **여행 비행기** (`TravelPlane`) | 클릭하면 내가 정한 여행 날짜까지 D-day | ✈️ |
+| **월급 돈주머니** (`PaydayPet`) | 클릭하면 돈이 우수수 떨어지면서 월급날 D-day | 💰 |
 
 ### 루돌프
 ![루돌프](previews/rudolph.png)
 
 ### 여행 비행기
 ![여행 비행기](previews/travel.png)
+
+### 월급 돈주머니
+![월급 돈주머니](previews/payday.png)
 
 ---
 
@@ -27,9 +31,10 @@ xcode-select --install
 ## 빌드
 
 ```bash
-./build.sh            # 두 펫 모두 빌드
+./build.sh            # 모든 펫 빌드
 ./build.sh rudolph    # 루돌프만
 ./build.sh travel     # 여행 비행기만
+./build.sh payday     # 월급 돈주머니만
 ```
 
 빌드한 앱은 `build/` 폴더에 생깁니다.
@@ -37,6 +42,7 @@ xcode-select --install
 ```
 build/Rudolph.app
 build/TravelPlane.app
+build/PaydayPet.app
 ```
 
 ## 실행
@@ -46,15 +52,17 @@ build/TravelPlane.app
 ```bash
 open build/Rudolph.app       # 루돌프
 open build/TravelPlane.app   # 여행 비행기
+open build/PaydayPet.app     # 월급 돈주머니
 ```
 
-Finder에서 `build` 폴더에 있는 앱을 더블클릭해도 됩니다. Dock 아이콘은 없고, 메뉴바에 🦌 또는 ✈️ 아이콘이 생깁니다.
+Finder에서 `build` 폴더에 있는 앱을 더블클릭해도 됩니다. Dock 아이콘은 없고, 메뉴바에 🦌 / ✈️ / 💰 아이콘이 생깁니다.
 
 **종료하기**: 메뉴바 아이콘 → `종료`. 터미널에서는 아래처럼 끌 수도 있습니다.
 
 ```bash
 pkill -x Rudolph
 pkill -x TravelPlane
+pkill -x PaydayPet
 ```
 
 ## 사용법
@@ -87,15 +95,27 @@ pkill -x TravelPlane
 - 설정 창의 **삭제** 버튼으로 여행 날짜를 지울 수 있습니다.
 - 클릭하면 하트와 함께 폴짝 뛰고, 날 때는 프로펠러가 돌면서 꼬리에 작은 구름이 남습니다.
 
+### 💰 월급 돈주머니
+
+1. 메뉴바 💰 → **`월급날 설정…`**을 누릅니다. 처음 실행할 때는 이 창이 자동으로 뜹니다.
+2. 매달 월급날(1~31일)을 고르고 저장합니다. 그 달에 없는 날(예: 31일)이면 말일로 계산합니다.
+3. **주말이면 금요일로 앞당기기**를 켜 두면, 월급날이 토요일이나 일요일일 때 그 앞 금요일을 월급날로 칩니다. 공휴일은 따지지 않습니다.
+4. 돈주머니를 클릭하면 하트와 함께 폴짝 뛰면서 **동전과 지폐가 우수수 떨어지고**, `월급날(12/25)까지 D-22`처럼 남은 날을 알려 줍니다.
+
+- 날아다니다가 가끔 동전을 흘립니다.
+- **월급날 당일**에는 하루 종일 돈이 쏟아지고, 말풍선에 "월급날!"이 나옵니다.
+- 메뉴바 💰 메뉴 맨 위에서도 다음 월급날과 남은 날을 볼 수 있습니다.
+
 ## 로그인할 때 자동으로 켜기
 
-시스템 설정 → 일반 → 로그인 항목 → `+`를 눌러 `build/Rudolph.app`이나 `build/TravelPlane.app`을 추가하세요. 원하는 앱만 추가하면 됩니다.
+시스템 설정 → 일반 → 로그인 항목 → `+`를 눌러 `build/` 안에서 원하는 펫 앱을 추가하세요. 원하는 앱만 추가하면 됩니다.
 
 ## 프로젝트 구조
 
 ```
 Rudolph/main.swift       루돌프 (AppKit, 파일 하나)
 TravelPlane/main.swift   여행 비행기 (AppKit, 파일 하나)
+PaydayPet/main.swift     월급 돈주머니 (AppKit, 파일 하나)
 build.sh                 빌드 스크립트 → build/*.app
 previews/                README용 미리보기 이미지
 ```
@@ -107,4 +127,5 @@ previews/                README용 미리보기 이미지
 ```bash
 ./build/Rudolph.app/Contents/MacOS/Rudolph --render previews/rudolph.png
 ./build/TravelPlane.app/Contents/MacOS/TravelPlane --render previews/travel.png
+./build/PaydayPet.app/Contents/MacOS/PaydayPet --render previews/payday.png
 ```
