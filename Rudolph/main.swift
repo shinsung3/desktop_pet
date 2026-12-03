@@ -176,6 +176,58 @@ func christmasText(now: Date = Date()) -> (String, String) {
     }
 }
 
+// MARK: - 말풍선 (한 번만 이미지로 그려서 재사용)
+
+struct BubbleArt { let image: CGImage; let size: CGSize }   // size: 꼬리 포함, pt 단위
+
+/// 한글이 들어 있는 고정 글꼴을 써서 시스템 대체 글꼴을 찾지 않게 함
+func makeBubble(small: String, big: String, line: NSColor, bigColor: NSColor, maxWidth: CGFloat) -> BubbleArt? {
+    let smallFont = NSFont(name: "AppleSDGothicNeo-Bold", size: 10.5) ?? .boldSystemFont(ofSize: 10.5)
+    let bigFont = big.hasPrefix("D")
+        ? (NSFont(name: "Menlo-Bold", size: 22) ?? .monospacedSystemFont(ofSize: 22, weight: .bold))
+        : (NSFont(name: "AppleSDGothicNeo-ExtraBold", size: 17) ?? .boldSystemFont(ofSize: 17))
+    let s1 = NSAttributedString(string: small, attributes: [.font: smallFont, .foregroundColor: line])
+    let s2 = NSAttributedString(string: big, attributes: [.font: bigFont, .foregroundColor: bigColor])
+    let z1 = s1.size(), z2 = s2.size()
+    let bw = min(maxWidth, (max(z1.width, z2.width) + 18).rounded())
+    let bh = (z1.height + z2.height + 10).rounded()
+    let tail: CGFloat = 6, scale: CGFloat = 2
+    guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(bw * scale), pixelsHigh: Int((bh + tail) * scale),
+                                     bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                     colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+          let gc = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    NSGraphicsContext.current = gc
+    let ctx = gc.cgContext
+    ctx.scaleBy(x: scale, y: scale)
+
+    let by = tail, cx = bw / 2
+    let paper = hex(0xFFFDF6)
+    func blob(_ inset: CGFloat, _ color: NSColor) {
+        color.setFill()
+        let r = CGRect(x: 0, y: by, width: bw, height: bh).insetBy(dx: inset, dy: inset)
+        ctx.fill(CGRect(x: r.minX + 3, y: r.minY, width: r.width - 6, height: r.height))   // 계단식 모서리
+        ctx.fill(CGRect(x: r.minX, y: r.minY + 3, width: r.width, height: r.height - 6))
+    }
+    blob(0, line)
+    blob(3, paper)
+    line.setFill()
+    ctx.fill(CGRect(x: cx - 6, y: by - 3, width: 12, height: 3))
+    ctx.fill(CGRect(x: cx - 3, y: by - 6, width: 6, height: 3))
+    paper.setFill()
+    ctx.fill(CGRect(x: cx - 3, y: by - 0.5, width: 6, height: 4))
+    ctx.fill(CGRect(x: cx - 3, y: by - 3, width: 6, height: 3))
+    line.setFill()
+    ctx.fill(CGRect(x: cx - 6, y: by - 3, width: 3, height: 3))
+    ctx.fill(CGRect(x: cx + 3, y: by - 3, width: 3, height: 3))
+
+    s2.draw(at: CGPoint(x: (cx - z2.width / 2).rounded(), y: by + 4))
+    s1.draw(at: CGPoint(x: (cx - z1.width / 2).rounded(), y: by + 4 + z2.height - 1))
+    guard let img = rep.cgImage else { return nil }
+    return BubbleArt(image: img, size: CGSize(width: bw, height: bh + tail))
+}
+
 struct Particle {
     var sprite: [String]
     var pos: CGPoint
@@ -224,6 +276,7 @@ final class Pet {
     var particles: [Particle] = []
     var zzzTimer: CGFloat = 0
     var bubbleAge: CGFloat = .infinity
+    var bubbleArt: BubbleArt?     // 말풍선 이미지 (클릭할 때마다 새로 그림)
     var fade: CGFloat = 0      // 0 → 1 서서히 나타나기
     var leaving = false
 
@@ -502,6 +555,7 @@ final class Pet {
         squash = 0.85
         glow = 0
         bubbleAge = 0
+        bubbleArt = nil
         faceMouse()
         for i in 0..<3 {
             spawn(Sprites.heart, color: hex(0xFF5C8A), scale: 2.4,
@@ -618,57 +672,24 @@ final class Pet {
         }
     }
 
-    /// 픽셀 말풍선: 크리스마스 D-day
+    /// 픽셀 말풍선: 크리스마스 D-day (클릭할 때 한 번만 그려 둔 이미지를 띄움)
     func drawBubble(_ ctx: CGContext, rect: CGRect, bottom: CGFloat) {
-        let (small, big) = christmasText()
-        let smallAttr: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 10.5, weight: .bold), .foregroundColor: hex(0x3A2213),
-        ]
-        let bigAttr: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: big.count > 6 ? 15 : 22, weight: .heavy), .foregroundColor: hex(0xD62828),
-        ]
-        let s1 = NSAttributedString(string: small, attributes: smallAttr)
-        let s2 = NSAttributedString(string: big, attributes: bigAttr)
-        let z1 = s1.size(), z2 = s2.size()
-        let bw = (max(z1.width, z2.width) + 18).rounded()
-        let bh = (z1.height + z2.height + 10).rounded()
-
-        // 등장/퇴장 애니메이션
+        if bubbleArt == nil {
+            let (small, big) = christmasText()
+            bubbleArt = makeBubble(small: small, big: big, line: hex(0x3A2213), bigColor: hex(0xD62828), maxWidth: rect.width - 4)
+        }
+        guard let art = bubbleArt else { return }
         let popIn = min(1, bubbleAge / 0.15)
         let fadeOut = min(1, (Config.bubbleDuration - bubbleAge) / 0.3)
         let scale = 0.7 + 0.3 * popIn
+        let cx = rect.midX
         ctx.saveGState()
         ctx.setAlpha(max(0, min(popIn, fadeOut)))
-
-        let cx = rect.midX
-        let tailH: CGFloat = 6
-        let by = bottom + tailH
-        ctx.translateBy(x: cx, y: by)
+        ctx.translateBy(x: cx, y: bottom)
         ctx.scaleBy(x: scale, y: scale)
-        ctx.translateBy(x: -cx, y: -by)
-
-        let x = (cx - bw / 2).rounded()
-        func blob(_ inset: CGFloat, _ color: NSColor) {
-            color.setFill()
-            let r = CGRect(x: x, y: by, width: bw, height: bh).insetBy(dx: inset, dy: inset)
-            ctx.fill(CGRect(x: r.minX + 3, y: r.minY, width: r.width - 6, height: r.height))   // 계단식 모서리
-            ctx.fill(CGRect(x: r.minX, y: r.minY + 3, width: r.width, height: r.height - 6))
-        }
-        blob(0, hex(0x3A2213))
-        blob(3, hex(0xFFFDF6))
-        // 꼬리
-        hex(0x3A2213).setFill()
-        ctx.fill(CGRect(x: cx - 6, y: by - 3, width: 12, height: 3))
-        ctx.fill(CGRect(x: cx - 3, y: by - 6, width: 6, height: 3))
-        hex(0xFFFDF6).setFill()
-        ctx.fill(CGRect(x: cx - 3, y: by - 0.5, width: 6, height: 4))
-        ctx.fill(CGRect(x: cx - 3, y: by - 3, width: 6, height: 3))
-        hex(0x3A2213).setFill()
-        ctx.fill(CGRect(x: cx - 6, y: by - 3, width: 3, height: 3))
-        ctx.fill(CGRect(x: cx + 3, y: by - 3, width: 3, height: 3))
-
-        s2.draw(at: CGPoint(x: (cx - z2.width / 2).rounded(), y: by + 4))
-        s1.draw(at: CGPoint(x: (cx - z1.width / 2).rounded(), y: by + 4 + z2.height - 1))
+        ctx.translateBy(x: -cx, y: -bottom)
+        ctx.interpolationQuality = .high
+        ctx.draw(art.image, in: CGRect(x: (cx - art.size.width / 2).rounded(), y: bottom, width: art.size.width, height: art.size.height))
         ctx.restoreGState()
     }
 }
