@@ -3,7 +3,7 @@
 #   ./build.sh            → 모든 펫 빌드
 #   ./build.sh rudolph    → 루돌프만
 #   ./build.sh travel     → 여행 비행기만
-#   ./build.sh payday     → 월급 돈주머니만
+#   ./build.sh payday     → 월급 만 원만
 # 결과물: build/Rudolph.app, build/TravelPlane.app, build/PaydayPet.app
 set -e
 cd "$(dirname "$0")"
@@ -41,11 +41,11 @@ target=${1:-all}
 case $target in
   rudolph) build_app Rudolph Rudolph "루돌프" local.desktoppet.rudolph ;;
   travel)  build_app TravelPlane TravelPlane "여행 비행기" local.desktoppet.travel ;;
-  payday)  build_app PaydayPet PaydayPet "월급 돈주머니" local.desktoppet.payday ;;
+  payday)  build_app PaydayPet PaydayPet "월급 만 원" local.desktoppet.payday ;;
   all)
     build_app Rudolph Rudolph "루돌프" local.desktoppet.rudolph
     build_app TravelPlane TravelPlane "여행 비행기" local.desktoppet.travel
-    build_app PaydayPet PaydayPet "월급 돈주머니" local.desktoppet.payday
+    build_app PaydayPet PaydayPet "월급 만 원" local.desktoppet.payday
     ;;
   *) echo "사용법: ./build.sh [rudolph|travel|payday]"; exit 1 ;;
 esac

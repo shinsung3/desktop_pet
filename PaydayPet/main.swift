@@ -1,149 +1,177 @@
 import AppKit
 
-// 월급 D-day 돈주머니 펫
-// 날개 달린 돈주머니가 화면을 날아다니며 가끔 동전을 흘림.
+// 월급 D-day 만 원 지폐 펫
+// 다리 달린 초록색 만 원짜리가 화면을 뚜벅뚜벅 걸어다니며 가끔 동전을 흘림.
 // 클릭하면 하트 + 폴짝 + 동전·지폐가 우수수 + 월급날 D-day 말풍선.
 // 월급날 당일엔 하루 종일 돈이 쏟아짐. 월급날은 메뉴바 💰 → "월급날 설정…" 에서 정함.
 
 // MARK: - 설정값
 
 enum Config {
-    static let px: CGFloat = 3                               // 픽셀 1칸 = 화면 3pt
-    static let windowSize = CGSize(width: 220, height: 250)  // 펫 창 크기 (돈 떨어질 공간 + 말풍선)
-    static let flySpeed: ClosedRange<CGFloat> = 70...150     // 날아다니는 속도 (pt/s)
-    static let maxThrow: CGFloat = 2200                      // 던지기 최대 속도
+    static let px: CGFloat = 2                               // 픽셀 1칸 = 화면 2pt (작게)
+    static let windowSize = CGSize(width: 170, height: 190)  // 펫 창 크기 (돈 떨어질 공간 + 말풍선)
+    static let walkSpeed: ClosedRange<CGFloat> = 38...62     // 걷는 속도 (pt/s)
+    static let maxThrow: CGFloat = 2000                      // 던지기 최대 속도
     static let fps: Double = 60
     static let bubbleDuration: CGFloat = 4                   // 말풍선 표시 시간 (초)
-    static let hopHeight: CGFloat = 26                       // 클릭했을 때 폴짝 높이
-    static let hopTime: CGFloat = 0.5
+    static let hopHeight: CGFloat = 20                       // 클릭했을 때 폴짝 높이
+    static let hopTime: CGFloat = 0.45
 }
 
-enum PetState { case fly, hover, rest, sleep, glide, dragged }
+enum PetState { case walk, idle, sit, sleep, glide, dragged }
 
 // MARK: - 픽셀 스프라이트
 
 enum Sprites {
-    // 정면을 보는 돈주머니 (21 x 19). 외곽선과 날개는 코드에서 그려줌.
-    // Y 주머니  y 그림자  T 끈  E 눈  C 볼  M 입  G ₩ 기호
-    static let body: [String] = [
-        "........Y.Y.Y........",
-        ".......YYYYYYY.......",
-        "........TTTTT........",
-        ".........YYY.........",
-        "......YYYYYYYYY......",
-        "....YYYYYYYYYYYYY....",
-        "...YYYYYYYYYYYYYYY...",
-        "..YYYYYEYYYYYEYYYYY..",
-        "..YYYYYEYYYYYEYYYYY..",
-        ".YYYYCYYYYMYYYYCYYYY.",
-        ".YYYYYYYYYYYYYYYYYYY.",
-        ".YYYYYYGYYYYYGYYYYYY.",
-        ".YYYYYYGGGGGGGYYYYYY.",
-        ".YYYYYYYGYGYGYYYYYYY.",
-        ".YYYYYYGGGGGGGYYYYYY.",
-        "..YYYYYYYGYGYYYYYYY..",
-        "..yyYYYYYYYYYYYYYyy..",
-        "...yyyyyyyyyyyyyyy...",
-        ".....yyyyyyyyyyy.....",
-    ]
-
-    // 왼쪽 날개 (5 x 5). 오른쪽은 좌우 반전.
-    static let wingUp = ["W....", "WW...", "WWW..", "wWWW.", ".wWWW"]
-    static let wingDown = [".wWWW", "wWWW.", "WWW..", "WW...", "W...."]
-
-    static let wingW = 5
-    static let cols = 21 + wingW * 2 + 2   // 몸 + 양쪽 날개 + 외곽선 여백
-    static let rows = 19 + 2
+    static let billW = 30, billH = 14   // 지폐 크기 (가로:세로 ≈ 실제 만 원권 비율)
+    static let armW = 2                 // 팔 길이
+    static let cols = billW + armW * 2 + 2
+    static let rows = billH + 6 + 2     // 지폐 + 다리 + 여백
+    static let ground = rows - 1        // 신발이 닿는 줄
     static var width: CGFloat { CGFloat(cols) * Config.px }
     static var height: CGFloat { CGFloat(rows) * Config.px }
 
-    struct Pose {
-        var wingsUp = true
+    // 지폐 얼굴과 다리 위치 (지폐 안 좌표)
+    static let eyes = [10, 17], eyeRow = 8
+    static let hips = [9, 20]
+
+    // 3x5 숫자
+    static let digit1 = [".X.", "XX.", ".X.", ".X.", "XXX"]
+    static let digit0 = ["XXX", "X.X", "X.X", "X.X", "XXX"]
+
+    /// 만 원권 무늬: G 바탕  D 진한 초록(테두리·숫자)  L 밝은 원(초상 자리)  E 눈  C 볼
+    static let bill: [[Character]] = {
+        var g = Array(repeating: Array(repeating: Character("G"), count: billW), count: billH)
+        for c in 1..<(billW - 1) { g[1][c] = "D"; g[billH - 2][c] = "D" }
+        for r in 1..<(billH - 1) { g[r][1] = "D"; g[r][billW - 2] = "D" }
+        // 오른쪽 밝은 타원
+        for r in 2..<(billH - 2) {
+            for c in 21..<(billW - 2) {
+                let dx = (CGFloat(c) - 24.5) / 3.2, dy = (CGFloat(r) - 6.5) / 4.2
+                if dx * dx + dy * dy <= 1 { g[r][c] = "L" }
+            }
+        }
+        // 10000
+        let digits = [digit1, digit0, digit0, digit0, digit0]
+        for (i, d) in digits.enumerated() {
+            for (r, line) in d.enumerated() {
+                for (c, ch) in line.enumerated() where ch == "X" { g[3 + r][3 + i * 4 + c] = "D" }
+            }
+        }
+        // 얼굴
+        for ex in eyes { g[eyeRow][ex] = "E"; g[eyeRow + 1][ex] = "E" }
+        g[eyeRow + 2][9] = "C"; g[eyeRow + 2][18] = "C"
+        for (r, c) in [(10, 12), (11, 13), (11, 14), (10, 15)] { g[r][c] = "E" }   // 웃는 입
+        return g
+    }()
+
+    enum Legs: Hashable { case walk(Int), stand, sit, dangle(Int), tuck }
+    enum Arms: Hashable { case swing(Int), down, up, wave(Int) }
+
+    struct Pose: Hashable {
+        var legs: Legs = .stand
+        var arms: Arms = .down
         var eyesClosed = false
+        var dir = 1            // 신발이 향하는 쪽
     }
 
-    private static var cache: [String: [[Character]]] = [:]
+    private static var cache: [Pose: [[Character]]] = [:]
 
     static func frame(_ p: Pose) -> [[Character]] {
-        let key = "\(p.wingsUp)\(p.eyesClosed)"
-        if let g = cache[key] { return g }
-
+        if let g = cache[p] { return g }
         var g = Array(repeating: Array(repeating: Character("."), count: cols), count: rows)
-        let top = 1, left = 1 + wingW
+        let left = 1 + armW
+        let d = p.dir
 
-        // 날개 (몸 양옆, 위로 펄럭 / 아래로 펄럭)
-        let wing = p.wingsUp ? wingUp : wingDown
-        let wingTop = top + (p.wingsUp ? 3 : 7)
-        for (r, line) in wing.enumerated() {
-            for (c, ch) in line.enumerated() where ch != "." {
-                g[wingTop + r][1 + c] = ch                          // 왼쪽
-                g[wingTop + r][cols - 2 - c] = ch                   // 오른쪽 (반전)
-            }
+        // 몸 높이 (걸을 때 한 걸음마다 살짝 들썩)
+        var bob = 0
+        if case .walk(let f) = p.legs, f % 2 == 1 { bob = 1 }
+        let top: Int
+        switch p.legs {
+        case .sit: top = ground - billH
+        case .tuck: top = 1
+        default: top = 2 - bob
         }
 
-        for (r, line) in body.enumerated() {
-            for (c, ch) in line.enumerated() where ch != "." { g[r + top][c + left] = ch }
+        // 지폐
+        for r in 0..<billH {
+            for c in 0..<billW { g[top + r][left + c] = bill[r][c] }
         }
-
         if p.eyesClosed {
-            for ex in [7, 13] {
-                g[top + 7][left + ex] = "Y"
-                g[top + 8][left + ex] = "Y"
-                for dx in -1...1 { g[top + 8][left + ex + dx] = "k" }
+            for ex in eyes {
+                g[top + eyeRow][left + ex] = "G"
+                g[top + eyeRow + 1][left + ex - 1] = "E"; g[top + eyeRow + 1][left + ex] = "E"
             }
         }
 
-        // 자동 외곽선
+        // 다리 (외곽선 없는 가는 선) + 신발
+        let hipRow = top + billH
+        func leg(_ hip: Int, dx: Int, lift: Int, length: Int? = nil) {
+            let end = length.map { hipRow + $0 } ?? (ground - lift)
+            guard end >= hipRow else { return }
+            let n = max(1, end - hipRow)
+            var x = left + hip
+            for r in hipRow...end {
+                x = left + hip + Int((Double(dx) * Double(r - hipRow) / Double(n)).rounded())
+                g[r][x] = "l"
+            }
+            g[end][x + d] = "l"                                   // 신발 앞코
+            if end - 1 >= hipRow, g[end - 1][x + d] == "." { g[end][x - d] = "l" }
+        }
+        switch p.legs {
+        case .walk(let f):
+            let pose: [(Int, Int, Int, Int)] = [(-2, 0, 2, 0), (-1, 1, 1, 0), (2, 0, -2, 0), (1, 0, -1, 1)]
+            let (dx0, lift0, dx1, lift1) = pose[f % 4]
+            leg(hips[0], dx: dx0 * d, lift: lift0)
+            leg(hips[1], dx: dx1 * d, lift: lift1)
+        case .stand:
+            leg(hips[0], dx: 0, lift: 0); leg(hips[1], dx: 0, lift: 0)
+        case .sit:
+            for h in hips { g[ground][left + h] = "l"; g[ground][left + h + d] = "l" }   // 앞으로 쭉 뻗은 발
+        case .dangle(let f):
+            let k = f % 2 == 0 ? 1 : -1
+            leg(hips[0], dx: k, lift: 0, length: 4); leg(hips[1], dx: -k, lift: 0, length: 4)
+        case .tuck:
+            leg(hips[0], dx: -1, lift: 0, length: 2); leg(hips[1], dx: 1, lift: 0, length: 2)
+        }
+
+        // 팔 (가는 선)
+        let armRow = top + 7
+        func arm(_ side: Int, up: Bool) {
+            let base = side < 0 ? left - 1 : left + billW
+            g[armRow][base] = "l"
+            g[armRow + (up ? -1 : 1)][base + side] = "l"
+        }
+        switch p.arms {
+        case .down: arm(-1, up: false); arm(1, up: false)
+        case .up: arm(-1, up: true); arm(1, up: true)
+        case .swing(let f), .wave(let f):
+            let flip = f % 2 == 0
+            arm(-1, up: flip); arm(1, up: !flip)
+        }
+
+        // 지폐에만 외곽선 (팔다리 'l'은 제외)
         let src = g
         for r in 0..<rows {
             for c in 0..<cols where src[r][c] == "." {
                 let nb = [(r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)]
-                if nb.contains(where: { $0.0 >= 0 && $0.0 < rows && $0.1 >= 0 && $0.1 < cols && src[$0.0][$0.1] != "." }) {
+                if nb.contains(where: { $0.0 >= 0 && $0.0 < rows && $0.1 >= 0 && $0.1 < cols && !".l".contains(src[$0.0][$0.1]) }) {
                     g[r][c] = "K"
                 }
             }
         }
-        cache[key] = g
+        cache[p] = g
         return g
     }
 
     static func color(_ ch: Character) -> NSColor? {
         switch ch {
-        case "K": return hex(0x5A3A12)
-        case "Y": return hex(0xF0C24B)
-        case "y": return hex(0xC9962E)
-        case "T": return hex(0x8A5A2B)
-        case "E", "k": return hex(0x1B1B1B)
+        case "K": return hex(0x2C5530)
+        case "G": return hex(0x9CCB86)
+        case "D": return hex(0x3F7A45)
+        case "L": return hex(0xD7EDC8)
+        case "E", "l": return hex(0x1B1B1B)
         case "C": return hex(0xFF9AA8)
-        case "M": return hex(0x7A3B1A)
-        case "G": return hex(0x3E8E3E)
-        case "W": return hex(0xFFFFFF)
-        case "w": return hex(0xD9E4F0)
-        default: return nil
-        }
-    }
-
-    // 쉬거나 잘 때 올라타는 구름 (30 x 8)
-    static let cloud: [String] = {
-        func w(_ n: Int) -> String { String(repeating: "W", count: n) }
-        func s(_ n: Int) -> String { String(repeating: "S", count: n) }
-        return [
-            ".........OOOO.........OOO.....",
-            "...OOO..OWWWWO..OOO..OWWWO....",
-            "..OWWWOOWWWWWWOOWWWOOWWWWWOO..",
-            ".O" + w(26) + "O.",
-            "O" + w(28) + "O",
-            "OSS" + w(23) + "SSSO",
-            ".O" + s(26) + "O.",
-            ".." + String(repeating: "O", count: 26) + "..",
-        ]
-    }()
-
-    static func cloudColor(_ ch: Character) -> NSColor? {
-        switch ch {
-        case "O": return hex(0x8A9BB5)
-        case "W": return hex(0xFFFFFF)
-        case "S": return hex(0xDCE5F2)
         default: return nil
         }
     }
@@ -153,10 +181,10 @@ enum Sprites {
     static let zzz = ["XXXX", "..X.", ".X..", "XXXX"]
     static let sparkle = ["..X..", "..X..", "XXXXX", "..X..", "..X.."]
     static let coin = [".ooo.", "oXhXo", "oXXXo", "oXXXo", ".ooo."]
-    static let bill = ["ooooooooo", "oXXXXXXXo", "oXXhhhXXo", "oXXXXXXXo", "ooooooooo"]
+    static let miniBill = ["ooooooooo", "oXXXXXXXo", "oXXXXhhXo", "oXXXXXXXo", "ooooooooo"]
 
     static let coinPalette: [Character: NSColor] = ["o": hex(0xB07A14), "X": hex(0xFFD54A), "h": hex(0xFFF3B0)]
-    static let billPalette: [Character: NSColor] = ["o": hex(0x2E6B34), "X": hex(0x7CC47A), "h": hex(0xD8F2C8)]
+    static let billPalette: [Character: NSColor] = ["o": hex(0x2C5530), "X": hex(0x9CCB86), "h": hex(0xD7EDC8)]
 }
 
 func hex(_ v: Int) -> NSColor {
@@ -233,6 +261,58 @@ enum Payday {
     }
 }
 
+// MARK: - 말풍선 (한 번만 이미지로 그려서 재사용)
+
+struct BubbleArt { let image: CGImage; let size: CGSize }   // size: 꼬리 포함, pt 단위
+
+/// 한글이 들어 있는 고정 글꼴을 써서 시스템 대체 글꼴을 찾지 않게 함
+func makeBubble(small: String, big: String, line: NSColor, bigColor: NSColor, maxWidth: CGFloat) -> BubbleArt? {
+    let smallFont = NSFont(name: "AppleSDGothicNeo-Bold", size: 10.5) ?? .boldSystemFont(ofSize: 10.5)
+    let bigFont = big.hasPrefix("D")
+        ? (NSFont(name: "Menlo-Bold", size: 22) ?? .monospacedSystemFont(ofSize: 22, weight: .bold))
+        : (NSFont(name: "AppleSDGothicNeo-ExtraBold", size: 17) ?? .boldSystemFont(ofSize: 17))
+    let s1 = NSAttributedString(string: small, attributes: [.font: smallFont, .foregroundColor: line])
+    let s2 = NSAttributedString(string: big, attributes: [.font: bigFont, .foregroundColor: bigColor])
+    let z1 = s1.size(), z2 = s2.size()
+    let bw = min(maxWidth, (max(z1.width, z2.width) + 18).rounded())
+    let bh = (z1.height + z2.height + 10).rounded()
+    let tail: CGFloat = 6, scale: CGFloat = 2
+    guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(bw * scale), pixelsHigh: Int((bh + tail) * scale),
+                                     bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                     colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+          let gc = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    NSGraphicsContext.current = gc
+    let ctx = gc.cgContext
+    ctx.scaleBy(x: scale, y: scale)
+
+    let by = tail, cx = bw / 2
+    let paper = hex(0xFFFDF6)
+    func blob(_ inset: CGFloat, _ color: NSColor) {
+        color.setFill()
+        let r = CGRect(x: 0, y: by, width: bw, height: bh).insetBy(dx: inset, dy: inset)
+        ctx.fill(CGRect(x: r.minX + 3, y: r.minY, width: r.width - 6, height: r.height))   // 계단식 모서리
+        ctx.fill(CGRect(x: r.minX, y: r.minY + 3, width: r.width, height: r.height - 6))
+    }
+    blob(0, line)
+    blob(3, paper)
+    line.setFill()
+    ctx.fill(CGRect(x: cx - 6, y: by - 3, width: 12, height: 3))
+    ctx.fill(CGRect(x: cx - 3, y: by - 6, width: 6, height: 3))
+    paper.setFill()
+    ctx.fill(CGRect(x: cx - 3, y: by - 0.5, width: 6, height: 4))
+    ctx.fill(CGRect(x: cx - 3, y: by - 3, width: 6, height: 3))
+    line.setFill()
+    ctx.fill(CGRect(x: cx - 6, y: by - 3, width: 3, height: 3))
+    ctx.fill(CGRect(x: cx + 3, y: by - 3, width: 3, height: 3))
+
+    s2.draw(at: CGPoint(x: (cx - z2.width / 2).rounded(), y: by + 4))
+    s1.draw(at: CGPoint(x: (cx - z1.width / 2).rounded(), y: by + 4 + z2.height - 1))
+    guard let img = rep.cgImage else { return nil }
+    return BubbleArt(image: img, size: CGSize(width: bw, height: bh + tail))
+}
+
 struct Particle {
     var sprite: [String]
     var pos: CGPoint
@@ -244,7 +324,7 @@ struct Particle {
     var gravity: CGFloat = 0   // 아래로 떨어지는 힘
     var sway: CGFloat = 0      // 지폐처럼 좌우로 살랑살랑
     var swaySeed: CGFloat = .random(in: 0...6)
-    var bobs = true            // 둥실둥실을 따라갈지
+    var bobs = true            // 걸음 들썩임을 따라갈지
 }
 
 // MARK: - 펫 뷰
@@ -268,23 +348,24 @@ final class Pet {
     var pos: CGPoint           // 창 원점(전역 좌표)
     var vel = CGVector.zero
     var target = CGPoint.zero
-    var speed: CGFloat = 100
+    var speed: CGFloat = 50
     var dir: CGFloat = 1
     var tilt: CGFloat = 0
-    var state: PetState = .hover
+    var state: PetState = .idle
     var stateTime: CGFloat = 0
     var stateDuration: CGFloat = 2
     var clock: CGFloat = .random(in: 0...10)
 
-    var flapPhase: CGFloat = 0
+    var stepPhase: CGFloat = 0
     var squash: CGFloat = 1
     var hopT: CGFloat = -1     // 0...hopTime 동안 폴짝 (음수면 안 뜀)
     var blinkTimer: CGFloat = .random(in: 2...5)
     var blinking: CGFloat = 0
     var particles: [Particle] = []
     var zzzTimer: CGFloat = 0
-    var dripTimer: CGFloat = .random(in: 1...3)
+    var dripTimer: CGFloat = .random(in: 2...4)
     var bubbleAge: CGFloat = .infinity
+    var bubbleArt: BubbleArt?     // 말풍선 이미지 (클릭할 때마다 새로 그림)
     var fade: CGFloat = 0      // 0 → 1 서서히 나타나기
     var leaving = false
 
@@ -296,8 +377,7 @@ final class Pet {
 
     static var W: CGFloat { Config.windowSize.width }
     static var H: CGFloat { Config.windowSize.height }
-    static let baseY: CGFloat = 64                 // 창 바닥에서 주머니까지 (아래는 돈이 떨어지는 공간)
-    static let cloudLift: CGFloat = 12             // 구름 위에 앉을 때 올라가는 높이
+    static let baseY: CGFloat = 48                 // 창 바닥에서 지폐 발까지 (아래는 돈이 떨어지는 공간)
 
     init(at origin: CGPoint) {
         self.pos = origin
@@ -322,7 +402,7 @@ final class Pet {
     // MARK: 화면 영역
 
     var currentScreen: NSScreen {
-        let center = CGPoint(x: pos.x + Pet.W / 2, y: pos.y + Pet.baseY + 30)
+        let center = CGPoint(x: pos.x + Pet.W / 2, y: pos.y + Pet.baseY + 20)
         return NSScreen.screens.first { $0.frame.contains(center) }
             ?? NSScreen.screens.min { dist($0.frame, center) < dist($1.frame, center) }
             ?? NSScreen.main!
@@ -333,12 +413,12 @@ final class Pet {
         return dx * dx + dy * dy
     }
 
-    /// 창 원점이 움직일 수 있는 범위 (주머니 몸이 화면 안에 있도록)
+    /// 창 원점이 움직일 수 있는 범위 (지폐 몸이 화면 안에 있도록)
     static func area(of screen: NSScreen) -> CGRect {
         let vf = screen.visibleFrame
-        let side = (W - Sprites.width) / 2 - 4
+        let side = (W - Sprites.width) / 2 - 2
         let minY = vf.minY - baseY
-        let maxY = vf.maxY - (baseY + Sprites.height + cloudLift + 6)
+        let maxY = vf.maxY - (baseY + Sprites.height + 4)
         return CGRect(x: vf.minX - side, y: minY, width: vf.width - W + side * 2, height: max(10, maxY - minY))
     }
 
@@ -349,12 +429,12 @@ final class Pet {
         for _ in 0..<10 {
             let p: CGPoint
             switch Double.random(in: 0..<1) {
-            case ..<0.3: p = CGPoint(x: .random(in: a.minX...a.maxX), y: pos.y)               // 옆으로
-            case ..<0.5: p = CGPoint(x: pos.x, y: .random(in: a.minY...a.maxY))               // 위아래로
-            default:     p = CGPoint(x: .random(in: a.minX...a.maxX), y: .random(in: a.minY...a.maxY)) // 대각선
+            case ..<0.4: p = CGPoint(x: pos.x + .random(in: -350...350), y: pos.y)                         // 옆으로
+            case ..<0.55: p = CGPoint(x: pos.x, y: pos.y + .random(in: -250...250))                        // 위아래로
+            default:     p = CGPoint(x: pos.x + .random(in: -350...350), y: pos.y + .random(in: -250...250)) // 대각선
             }
             let c = CGPoint(x: min(max(p.x, a.minX), a.maxX), y: min(max(p.y, a.minY), a.maxY))
-            if hypot(c.x - pos.x, c.y - pos.y) > 120 { return c }
+            if hypot(c.x - pos.x, c.y - pos.y) > 80 { return c }
         }
         return CGPoint(x: a.midX, y: a.midY)
     }
@@ -365,9 +445,9 @@ final class Pet {
         state = s
         stateTime = 0
         switch s {
-        case .fly:   target = randomTarget(); speed = .random(in: Config.flySpeed); stateDuration = 20
-        case .hover: stateDuration = duration ?? .random(in: 1.5...4)
-        case .rest:  stateDuration = duration ?? .random(in: 4...8)
+        case .walk:  target = randomTarget(); speed = .random(in: Config.walkSpeed); stateDuration = 25
+        case .idle:  stateDuration = duration ?? .random(in: 1.5...4)
+        case .sit:   stateDuration = duration ?? .random(in: 4...8)
         case .sleep: stateDuration = duration ?? .random(in: 10...25)
         default:     stateDuration = .infinity
         }
@@ -375,9 +455,9 @@ final class Pet {
 
     func pickNext() {
         switch Double.random(in: 0..<1) {
-        case ..<0.6:  enter(.fly)
-        case ..<0.82: enter(.hover)
-        case ..<0.93: enter(.rest)
+        case ..<0.6:  enter(.walk)
+        case ..<0.82: enter(.idle)
+        case ..<0.93: enter(.sit)
         default:      enter(.sleep)
         }
     }
@@ -390,87 +470,80 @@ final class Pet {
         let a = area
 
         switch state {
-        case .fly:
+        case .walk:
+            // 뚜벅뚜벅: 일정한 속도로 목표까지 걸어감
             let dx = target.x - pos.x, dy = target.y - pos.y
             let d = hypot(dx, dy)
-            let want = speed * min(1, d / 90)
-            let desired = d > 0.5 ? CGVector(dx: dx / d * want, dy: dy / d * want) : .zero
-            let k = min(1, dt * 2.5)
-            vel.dx += (desired.dx - vel.dx) * k
-            vel.dy += (desired.dy - vel.dy) * k
-            pos.x += vel.dx * dt
-            pos.y += vel.dy * dt
-            if d < 8 || stateTime > stateDuration { pickNext() }
+            if d > 0.5 {
+                vel = CGVector(dx: dx / d * speed, dy: dy / d * speed)
+                let step = min(d, speed * dt)
+                pos.x += dx / d * step
+                pos.y += dy / d * step
+            }
+            stepPhase += dt * speed / 9
+            if d < 2 || stateTime > stateDuration { vel = .zero; pickNext() }
 
-        case .hover, .rest, .sleep:
-            let damp = pow(0.03, dt)
-            vel.dx *= damp; vel.dy *= damp
-            pos.x += vel.dx * dt
-            pos.y += vel.dy * dt
+        case .idle, .sit, .sleep:
+            vel = .zero
+            if state == .idle { faceMouse() }
             if state == .sleep {
                 zzzTimer -= dt
                 if zzzTimer <= 0 {
                     zzzTimer = 1.2
                     spawn(Sprites.zzz, color: hex(0x7A8CA8), scale: 2,
-                          at: CGPoint(x: Pet.W / 2 + 34, y: Pet.baseY + 58), vel: CGVector(dx: 8, dy: 22), life: 2.2)
+                          at: CGPoint(x: Pet.W / 2 + 26, y: Pet.baseY + 30), vel: CGVector(dx: 8, dy: 20), life: 2.2)
                 }
             }
-            if stateTime > stateDuration { state == .sleep ? enter(.hover, duration: 1) : pickNext() }
+            if stateTime > stateDuration { state == .sleep ? enter(.idle, duration: 1) : pickNext() }
 
         case .glide:
             pos.x += vel.dx * dt
             pos.y += vel.dy * dt
-            let damp = pow(0.25, dt)
+            let damp = pow(0.2, dt)
             vel.dx *= damp; vel.dy *= damp
             if pos.x < a.minX { pos.x = a.minX; vel.dx = abs(vel.dx) * 0.6 }
             if pos.x > a.maxX { pos.x = a.maxX; vel.dx = -abs(vel.dx) * 0.6 }
             if pos.y < a.minY { pos.y = a.minY; vel.dy = abs(vel.dy) * 0.6 }
             if pos.y > a.maxY { pos.y = a.maxY; vel.dy = -abs(vel.dy) * 0.6 }
-            if hypot(vel.dx, vel.dy) < 25 { enter(.hover, duration: .random(in: 0.8...2)) }
+            stepPhase += dt * 10
+            if hypot(vel.dx, vel.dy) < 25 { vel = .zero; enter(.idle, duration: .random(in: 0.8...2)) }
 
         case .dragged:
-            break
+            stepPhase += dt * 10
         }
 
         if state != .dragged {
             pos.x = min(max(pos.x, a.minX), a.maxX)
             pos.y = min(max(pos.y, a.minY), a.maxY)
         }
-        if (state == .fly || state == .glide), abs(vel.dx) > 12 { dir = vel.dx > 0 ? 1 : -1 }
+        if (state == .walk || state == .glide), abs(vel.dx) > 3 { dir = vel.dx > 0 ? 1 : -1 }
 
-        // 돈 흘리기: 평소엔 날 때 가끔 동전 하나, 월급날엔 계속 우수수
+        // 돈 흘리기: 걸을 때 가끔 동전 하나, 월급날엔 계속 우수수
         dripTimer -= dt
         if dripTimer <= 0 {
             if Payday.isToday && state != .sleep {
                 dropMoney(count: 2)
-                dripTimer = 0.35
-            } else if state == .fly {
+                dripTimer = 0.4
+            } else if state == .walk {
                 dropMoney(count: 1, billChance: 0)
-                dripTimer = .random(in: 1.5...3.5)
+                dripTimer = .random(in: 2...4.5)
             } else {
                 dripTimer = 0.5
             }
         }
 
-        // 날개: 날 때 빠르게 퍼덕, 떠 있을 땐 천천히, 구름 위에선 접기
-        let flap: CGFloat
+        // 걸을 땐 좌우로 뒤뚱뒤뚱, 들고 있으면 흔들흔들
+        let wantTilt: CGFloat
         switch state {
-        case .fly, .glide: flap = 9
-        case .dragged: flap = 14
-        case .hover: flap = 4
-        case .rest, .sleep: flap = 0
+        case .walk: wantTilt = sin(stepPhase * .pi / 2) * 0.06
+        case .dragged: wantTilt = sin(clock * 9) * 0.12
+        default: wantTilt = 0
         }
-        flapPhase += dt * flap
-
-        // 날아가는 쪽으로 살짝 기울기
-        let wantTilt: CGFloat = (state == .fly || state == .glide)
-            ? max(-0.18, min(0.18, -vel.dx / 900))
-            : (state == .dragged ? sin(clock * 10) * 0.1 : 0)
-        tilt += (wantTilt - tilt) * min(1, dt * 6)
+        tilt += (wantTilt - tilt) * min(1, dt * 12)
 
         if hopT >= 0 {
             hopT += dt
-            if hopT >= Config.hopTime { hopT = -1; squash = 1.25 }
+            if hopT >= Config.hopTime { hopT = -1; squash = 1.2 }
         }
         squash += (1 - squash) * min(1, dt * 10)
 
@@ -500,24 +573,29 @@ final class Pet {
         view.needsDisplay = true
     }
 
-    /// 주머니에서 돈이 떨어짐. 주머니가 움직이는 만큼 반대로 보정해서 화면에서는 똑바로 떨어져 보임.
+    /// 돈이 떨어짐. 지폐가 움직이는 만큼 반대로 보정해서 화면에서는 똑바로 떨어져 보임.
     func dropMoney(count: Int, billChance: Double = 0.35, burst: Bool = false) {
         for _ in 0..<count {
             let isBill = Double.random(in: 0..<1) < billChance
             var p = Particle(
-                sprite: isBill ? Sprites.bill : Sprites.coin,
-                pos: CGPoint(x: Pet.W / 2 - 8 + .random(in: -22...22), y: Pet.baseY + (burst ? 40 : 10)),
-                vel: CGVector(dx: -vel.dx + (burst ? .random(in: -90...90) : .random(in: -15...15)),
-                              dy: -vel.dy + (burst ? .random(in: 120...260) : .random(in: -10...20))),
-                life: burst ? 1.6 : 1.3,
+                sprite: isBill ? Sprites.miniBill : Sprites.coin,
+                pos: CGPoint(x: Pet.W / 2 - 6 + .random(in: -24...24), y: Pet.baseY + (burst ? 24 : 8)),
+                vel: CGVector(dx: -vel.dx + (burst ? .random(in: -80...80) : .random(in: -12...12)),
+                              dy: -vel.dy + (burst ? .random(in: 110...230) : .random(in: -10...20))),
+                life: burst ? 1.5 : 1.2,
                 palette: isBill ? Sprites.billPalette : Sprites.coinPalette,
                 scale: 2,
-                gravity: isBill ? 260 : 520)
-            p.sway = isBill ? 40 : 0
+                gravity: isBill ? 240 : 500)
+            p.sway = isBill ? 36 : 0
             p.bobs = false
             if isBill { p.vel.dy *= 0.6 }
             particles.append(p)
         }
+    }
+
+    func faceMouse() {
+        let mx = NSEvent.mouseLocation.x - (pos.x + Pet.W / 2)
+        if abs(mx) > 30 { dir = mx > 0 ? 1 : -1 }
     }
 
     func spawn(_ sprite: [String], color: NSColor, scale: CGFloat, at p: CGPoint, vel: CGVector, life: CGFloat) {
@@ -528,8 +606,8 @@ final class Pet {
         for i in 0..<8 {
             let ang = CGFloat(i) / 8 * .pi * 2
             spawn(Sprites.sparkle, color: hex(0xFFD54A), scale: 2,
-                  at: CGPoint(x: Pet.W / 2 - 5 + cos(ang) * 26, y: Pet.baseY + 28 + sin(ang) * 20),
-                  vel: CGVector(dx: cos(ang) * 50, dy: sin(ang) * 40), life: 0.9)
+                  at: CGPoint(x: Pet.W / 2 - 5 + cos(ang) * 24, y: Pet.baseY + 18 + sin(ang) * 16),
+                  vel: CGVector(dx: cos(ang) * 45, dy: sin(ang) * 35), life: 0.9)
         }
     }
 
@@ -564,7 +642,7 @@ final class Pet {
                 if sp > Config.maxThrow { v.dx *= Config.maxThrow / sp; v.dy *= Config.maxThrow / sp }
                 vel = v
             }
-            if hypot(vel.dx, vel.dy) > 60 { enter(.glide) } else { enter(.hover) }
+            if hypot(vel.dx, vel.dy) > 60 { enter(.glide) } else { vel = .zero; enter(.idle) }
         } else {
             poke()
         }
@@ -572,16 +650,18 @@ final class Pet {
 
     /// 클릭: 하트 + 폴짝 + 돈 우수수 + 월급 D-day 말풍선
     func poke() {
-        enter(.hover, duration: Config.bubbleDuration)
+        enter(.idle, duration: Config.bubbleDuration)
         vel = .zero
         hopT = 0
         squash = 0.8
         bubbleAge = 0
-        dropMoney(count: Payday.isToday ? 24 : 12, billChance: 0.4, burst: true)
+        bubbleArt = nil
+        faceMouse()
+        dropMoney(count: Payday.isToday ? 22 : 12, billChance: 0.4, burst: true)
         for i in 0..<3 {
-            spawn(Sprites.heart, color: hex(0xFF5C8A), scale: 2.4,
-                  at: CGPoint(x: Pet.W / 2 - 6 + CGFloat(i - 1) * 24, y: Pet.baseY + Sprites.height - 6),
-                  vel: CGVector(dx: CGFloat(i - 1) * 20, dy: .random(in: 30...45)), life: 1.2)
+            spawn(Sprites.heart, color: hex(0xFF5C8A), scale: 2,
+                  at: CGPoint(x: Pet.W / 2 - 5 + CGFloat(i - 1) * 20, y: Pet.baseY + Sprites.height - 4),
+                  vel: CGVector(dx: CGFloat(i - 1) * 18, dy: .random(in: 28...40)), life: 1.2)
         }
     }
 
@@ -603,12 +683,23 @@ final class Pet {
 
     var currentPose: Sprites.Pose {
         var p = Sprites.Pose()
-        p.wingsUp = (state == .rest || state == .sleep) ? false : Int(flapPhase) % 2 == 0
-        p.eyesClosed = state == .sleep || blinking > 0
+        p.dir = dir > 0 ? 1 : -1
+        let f = Int(stepPhase)
+        if hopT >= 0 {
+            p.legs = .tuck; p.arms = .up
+        } else {
+            switch state {
+            case .walk:    p.legs = .walk(f); p.arms = .swing(f / 2)
+            case .idle:    p.legs = .stand; p.arms = .down
+            case .sit:     p.legs = .sit; p.arms = .down
+            case .sleep:   p.legs = .sit; p.arms = .down; p.eyesClosed = true
+            case .glide:   p.legs = .dangle(f); p.arms = .up
+            case .dragged: p.legs = .dangle(f); p.arms = .wave(f)
+            }
+        }
+        if blinking > 0 { p.eyesClosed = true }
         return p
     }
-
-    var onCloud: Bool { state == .rest || state == .sleep }
 
     var hopY: CGFloat {
         guard hopT >= 0 else { return 0 }
@@ -619,16 +710,14 @@ final class Pet {
     func draw(in rect: CGRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let px = Config.px
-        let float = state == .dragged ? 0 : (sin(clock * 2.4) * 3).rounded()
         let sx = ((rect.width - Sprites.width) / 2).rounded()
-        let sy = Pet.baseY + float + (onCloud ? Pet.cloudLift : 0) + hopY
+        let sy = Pet.baseY + hopY
 
         let g = Sprites.frame(currentPose)
 
         ctx.saveGState()
-        ctx.translateBy(x: sx + Sprites.width / 2, y: sy + Sprites.height / 2)
+        ctx.translateBy(x: sx + Sprites.width / 2, y: sy)
         ctx.rotate(by: tilt)
-        ctx.translateBy(x: 0, y: -Sprites.height / 2)
         ctx.scaleBy(x: squash, y: 1 / squash)
         ctx.translateBy(x: -Sprites.width / 2, y: 0)
         ctx.setShouldAntialias(tilt.magnitude > 0.02)
@@ -643,91 +732,43 @@ final class Pet {
         ctx.restoreGState()
         ctx.setShouldAntialias(false)
 
-        if onCloud {
-            let cw = CGFloat(Sprites.cloud[0].count) * px
-            let cx = ((rect.width - cw) / 2).rounded()
-            let cy = Pet.baseY + float - 2
-            for (r, line) in Sprites.cloud.enumerated() {
-                for (c, ch) in line.enumerated() {
-                    guard let col = Sprites.cloudColor(ch) else { continue }
-                    col.setFill()
-                    ctx.fill(CGRect(x: cx + CGFloat(c) * px, y: cy + CGFloat(Sprites.cloud.count - 1 - r) * px, width: px, height: px))
-                }
-            }
-        }
-
-        // 돈과 하트는 주머니 앞에
-        for p in particles { drawParticle(ctx, p, float: p.bobs ? float : 0) }
+        for p in particles { drawParticle(ctx, p) }
 
         if bubbleAge < Config.bubbleDuration {
             drawBubble(ctx, rect: rect, bottom: sy + Sprites.height + 2)
         }
     }
 
-    func drawParticle(_ ctx: CGContext, _ p: Particle, float: CGFloat) {
+    func drawParticle(_ ctx: CGContext, _ p: Particle) {
         let a = max(0, min(1, (p.life - p.age) / 0.4))   // 마지막 0.4초 동안 사라짐
         let s = p.scale, h = CGFloat(p.sprite.count)
         for (r, line) in p.sprite.enumerated() {
             for (c, ch) in line.enumerated() {
                 guard let col = p.palette[ch] else { continue }
                 col.withAlphaComponent(a).setFill()
-                ctx.fill(CGRect(x: (p.pos.x + CGFloat(c) * s).rounded(), y: (p.pos.y + float + (h - 1 - CGFloat(r)) * s).rounded(), width: s, height: s))
+                ctx.fill(CGRect(x: (p.pos.x + CGFloat(c) * s).rounded(), y: (p.pos.y + (h - 1 - CGFloat(r)) * s).rounded(), width: s, height: s))
             }
         }
     }
 
-    /// 픽셀 말풍선: 월급 D-day
+    /// 픽셀 말풍선 (클릭할 때 한 번만 그려 둔 이미지를 띄움)
     func drawBubble(_ ctx: CGContext, rect: CGRect, bottom: CGFloat) {
-        let (small, big) = Payday.text()
-        let smallAttr: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 10.5, weight: .bold), .foregroundColor: hex(0x5A3A12),
-        ]
-        let bigAttr: [NSAttributedString.Key: Any] = [
-            .font: big.hasPrefix("D")
-                ? NSFont.monospacedSystemFont(ofSize: 22, weight: .heavy)
-                : NSFont.systemFont(ofSize: 18, weight: .heavy),
-            .foregroundColor: hex(0x2F8A3A),
-        ]
-        let s1 = NSAttributedString(string: small, attributes: smallAttr)
-        let s2 = NSAttributedString(string: big, attributes: bigAttr)
-        let z1 = s1.size(), z2 = s2.size()
-        let bw = min(rect.width - 4, (max(z1.width, z2.width) + 18).rounded())
-        let bh = (z1.height + z2.height + 10).rounded()
-
+        if bubbleArt == nil {
+            let (small, big) = Payday.text()
+            bubbleArt = makeBubble(small: small, big: big, line: hex(0x2C5530), bigColor: hex(0x2F8A3A), maxWidth: rect.width - 4)
+        }
+        guard let art = bubbleArt else { return }
         let popIn = min(1, bubbleAge / 0.15)
         let fadeOut = min(1, (Config.bubbleDuration - bubbleAge) / 0.3)
         let scale = 0.7 + 0.3 * popIn
+        let cx = rect.midX
         ctx.saveGState()
         ctx.setAlpha(max(0, min(popIn, fadeOut)))
-
-        let cx = rect.midX
-        let by = bottom + 6
-        ctx.translateBy(x: cx, y: by)
+        ctx.translateBy(x: cx, y: bottom)
         ctx.scaleBy(x: scale, y: scale)
-        ctx.translateBy(x: -cx, y: -by)
-
-        let x = (cx - bw / 2).rounded()
-        func blob(_ inset: CGFloat, _ color: NSColor) {
-            color.setFill()
-            let r = CGRect(x: x, y: by, width: bw, height: bh).insetBy(dx: inset, dy: inset)
-            ctx.fill(CGRect(x: r.minX + 3, y: r.minY, width: r.width - 6, height: r.height))
-            ctx.fill(CGRect(x: r.minX, y: r.minY + 3, width: r.width, height: r.height - 6))
-        }
-        let line = hex(0x5A3A12), paper = hex(0xFFFDF6)
-        blob(0, line)
-        blob(3, paper)
-        line.setFill()
-        ctx.fill(CGRect(x: cx - 6, y: by - 3, width: 12, height: 3))
-        ctx.fill(CGRect(x: cx - 3, y: by - 6, width: 6, height: 3))
-        paper.setFill()
-        ctx.fill(CGRect(x: cx - 3, y: by - 0.5, width: 6, height: 4))
-        ctx.fill(CGRect(x: cx - 3, y: by - 3, width: 6, height: 3))
-        line.setFill()
-        ctx.fill(CGRect(x: cx - 6, y: by - 3, width: 3, height: 3))
-        ctx.fill(CGRect(x: cx + 3, y: by - 3, width: 3, height: 3))
-
-        s2.draw(at: CGPoint(x: (cx - z2.width / 2).rounded(), y: by + 4))
-        s1.draw(at: CGPoint(x: (cx - z1.width / 2).rounded(), y: by + 4 + z2.height - 1))
+        ctx.translateBy(x: -cx, y: -bottom)
+        ctx.interpolationQuality = .high
+        ctx.draw(art.image, in: CGRect(x: (cx - art.size.width / 2).rounded(), y: bottom, width: art.size.width, height: art.size.height))
         ctx.restoreGState()
     }
 }
@@ -737,7 +778,7 @@ final class MenuTarget: NSObject {
     init(pet: Pet) { self.pet = pet }
     @objc func toggleSleep(_ sender: Any?) {
         guard let pet else { return }
-        if pet.state == .sleep { pet.enter(.hover, duration: 1) } else { pet.enter(.sleep, duration: 60) }
+        if pet.state == .sleep { pet.enter(.idle, duration: 1) } else { pet.enter(.sleep, duration: 60) }
     }
     @objc func remove(_ sender: Any?) { pet?.leave() }
 }
@@ -761,7 +802,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(summaryItem)
         menu.addItem(NSMenuItem(title: "월급날 설정…", action: #selector(setPayday), keyEquivalent: "d"))
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "돈주머니 추가", action: #selector(addPetAction), keyEquivalent: "n"))
+        menu.addItem(NSMenuItem(title: "만 원 추가", action: #selector(addPetAction), keyEquivalent: "n"))
         menu.addItem(NSMenuItem(title: "모두 불러오기", action: #selector(summon), keyEquivalent: "s"))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
@@ -794,7 +835,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let alert = NSAlert()
         alert.messageText = "월급날 설정"
-        alert.informativeText = "매달 월급이 들어오는 날을 골라 주세요. 돈주머니를 누르면 D-day를 알려줘요."
+        alert.informativeText = "매달 월급이 들어오는 날을 골라 주세요. 만 원을 누르면 D-day를 알려줘요."
 
         let label = NSTextField(labelWithString: "매달")
         label.frame = NSRect(x: 0, y: 34, width: 34, height: 22)
@@ -823,26 +864,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let a = Pet.area(of: NSScreen.main ?? NSScreen.screens[0])
         let p0 = CGPoint(x: .random(in: a.minX...a.maxX), y: .random(in: a.minY...a.maxY))
         let pet = Pet(at: p0)
-        pet.enter(.hover, duration: 1.2)
+        pet.enter(.idle, duration: 1.2)
         pet.sparkleBurst()
         pet.onRemove = { [weak self] p in self?.pets.removeAll { $0 === p } }
         pets.append(pet)
     }
 
+    /// 모두 커서 쪽으로 걸어옴 (조금 빠르게)
     @objc func summon() {
         let m = NSEvent.mouseLocation
         for p in pets where !p.leaving {
-            p.enter(.fly)
-            p.target = CGPoint(x: m.x - Pet.W / 2 + .random(in: -80...80), y: m.y - Pet.baseY - 30 + .random(in: -40...40))
-            p.speed = 320
+            p.enter(.walk)
+            p.target = CGPoint(x: m.x - Pet.W / 2 + .random(in: -70...70), y: m.y - Pet.baseY - 20 + .random(in: -30...30))
+            p.speed = 140
         }
     }
 }
 
 /// 디버그용: `PaydayPet --render out.png` → 주요 포즈를 한 장의 PNG로 저장
 func renderPreview(to path: String) {
-    let poses: [(PetState, CGFloat, CGFloat, Bool)] = [   // 상태, 날개, 말풍선, 돈 우수수
-        (.hover, 0, 1, true), (.fly, 0, 99, false), (.fly, 1, 99, false), (.rest, 0, 99, false), (.sleep, 0, 99, false),
+    let poses: [(PetState, CGFloat, CGFloat, Bool)] = [   // 상태, 걸음, 말풍선, 클릭(폴짝+돈)
+        (.idle, 0, 1, true), (.walk, 0, 99, false), (.walk, 1, 99, false), (.walk, 2, 99, false), (.walk, 3, 99, false),
+        (.sit, 0, 99, false), (.sleep, 0, 99, false), (.dragged, 0, 99, false),
     ]
     let sz = Config.windowSize, scale: CGFloat = 2
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(sz.width * CGFloat(poses.count) * scale),
@@ -856,14 +899,14 @@ func renderPreview(to path: String) {
     hex(0xDDE6EE).setFill(); ctx.fill(CGRect(x: 0, y: 0, width: sz.width * CGFloat(poses.count), height: sz.height))
     let pet = Pet(at: .zero)
     pet.window.orderOut(nil)
-    for (i, (st, flap, bub, money)) in poses.enumerated() {
-        pet.state = st; pet.flapPhase = flap; pet.bubbleAge = bub; pet.clock = 0; pet.tilt = 0
-        pet.vel = .zero; pet.hopT = money ? 0.25 : -1
+    pet.dir = 1
+    for (i, (st, step, bub, click)) in poses.enumerated() {
+        pet.state = st; pet.stepPhase = step; pet.bubbleAge = bub; pet.clock = 0; pet.tilt = 0
+        pet.vel = .zero; pet.hopT = click ? 0.22 : -1
         pet.particles = []
-        if money {   // 돈이 떨어지는 장면 미리보기
+        if click {   // 돈이 떨어지는 장면 미리보기
             pet.dropMoney(count: 14, billChance: 0.4, burst: true)
-            for _ in 0..<40 { pet.particles.indices.forEach { j in
-                pet.particles[j].age += 0.012
+            for _ in 0..<70 { pet.particles.indices.forEach { j in
                 pet.particles[j].vel.dy -= pet.particles[j].gravity * 0.012
                 pet.particles[j].pos.x += pet.particles[j].vel.dx * 0.012
                 pet.particles[j].pos.y += pet.particles[j].vel.dy * 0.012

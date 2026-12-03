@@ -6,7 +6,7 @@
 |---|---|---|
 | **루돌프** (`Rudolph`) | 크리스마스 전용. 클릭하면 크리스마스 D-day | 🦌 |
 | **여행 비행기** (`TravelPlane`) | 클릭하면 내가 정한 여행 날짜까지 D-day | ✈️ |
-| **월급 돈주머니** (`PaydayPet`) | 클릭하면 돈이 우수수 떨어지면서 월급날 D-day | 💰 |
+| **월급 만 원** (`PaydayPet`) | 다리 달린 만 원짜리. 클릭하면 돈이 우수수 떨어지면서 월급날 D-day | 💰 |
 
 ### 루돌프
 ![루돌프](previews/rudolph.png)
@@ -14,8 +14,8 @@
 ### 여행 비행기
 ![여행 비행기](previews/travel.png)
 
-### 월급 돈주머니
-![월급 돈주머니](previews/payday.png)
+### 월급 만 원
+![월급 만 원](previews/payday.png)
 
 ---
 
@@ -34,7 +34,7 @@ xcode-select --install
 ./build.sh            # 모든 펫 빌드
 ./build.sh rudolph    # 루돌프만
 ./build.sh travel     # 여행 비행기만
-./build.sh payday     # 월급 돈주머니만
+./build.sh payday     # 월급 만 원만
 ```
 
 빌드한 앱은 `build/` 폴더에 생깁니다.
@@ -52,7 +52,7 @@ build/PaydayPet.app
 ```bash
 open build/Rudolph.app       # 루돌프
 open build/TravelPlane.app   # 여행 비행기
-open build/PaydayPet.app     # 월급 돈주머니
+open build/PaydayPet.app     # 월급 만 원
 ```
 
 Finder에서 `build` 폴더에 있는 앱을 더블클릭해도 됩니다. Dock 아이콘은 없고, 메뉴바에 🦌 / ✈️ / 💰 아이콘이 생깁니다.
@@ -95,14 +95,15 @@ pkill -x PaydayPet
 - 설정 창의 **삭제** 버튼으로 여행 날짜를 지울 수 있습니다.
 - 클릭하면 하트와 함께 폴짝 뛰고, 날 때는 프로펠러가 돌면서 꼬리에 작은 구름이 남습니다.
 
-### 💰 월급 돈주머니
+### 💰 월급 만 원
 
 1. 메뉴바 💰 → **`월급날 설정…`**을 누릅니다. 처음 실행할 때는 이 창이 자동으로 뜹니다.
 2. 매달 월급날(1~31일)을 고르고 저장합니다. 그 달에 없는 날(예: 31일)이면 말일로 계산합니다.
 3. **주말이면 금요일로 앞당기기**를 켜 두면, 월급날이 토요일이나 일요일일 때 그 앞 금요일을 월급날로 칩니다. 공휴일은 따지지 않습니다.
-4. 돈주머니를 클릭하면 하트와 함께 폴짝 뛰면서 **동전과 지폐가 우수수 떨어지고**, `월급날(12/25)까지 D-22`처럼 남은 날을 알려 줍니다.
+4. 만 원을 클릭하면 하트와 함께 폴짝 뛰면서 **동전과 지폐가 우수수 떨어지고**, `월급날(12/25)까지 D-22`처럼 남은 날을 알려 줍니다.
 
-- 날아다니다가 가끔 동전을 흘립니다.
+- 초록색 만 원짜리 지폐가 다리로 뚜벅뚜벅 화면 여기저기를 걸어다니다가, 가끔 동전을 흘립니다.
+- 멈추면 앉아서 쉬거나 잠을 잡니다. 다른 펫보다 크기가 작습니다.
 - **월급날 당일**에는 하루 종일 돈이 쏟아지고, 말풍선에 "월급날!"이 나옵니다.
 - 메뉴바 💰 메뉴 맨 위에서도 다음 월급날과 남은 날을 볼 수 있습니다.
 
@@ -115,7 +116,7 @@ pkill -x PaydayPet
 ```
 Rudolph/main.swift       루돌프 (AppKit, 파일 하나)
 TravelPlane/main.swift   여행 비행기 (AppKit, 파일 하나)
-PaydayPet/main.swift     월급 돈주머니 (AppKit, 파일 하나)
+PaydayPet/main.swift     월급 만 원 (AppKit, 파일 하나)
 build.sh                 빌드 스크립트 → build/*.app
 previews/                README용 미리보기 이미지
 ```
