@@ -7,7 +7,7 @@ import AppKit
 // MARK: - 설정값
 
 enum Config {
-    static let px: CGFloat = 3                               // 픽셀 1칸 = 화면 3pt
+    static let px: CGFloat = 2                               // 픽셀 1칸 = 화면 3pt
     static let windowSize = CGSize(width: 180, height: 180)  // 펫 창 크기 (말풍선/하트 공간 포함)
     static let flySpeed: ClosedRange<CGFloat> = 80...170     // 날아다니는 속도 (pt/s)
     static let maxThrow: CGFloat = 2200                      // 던지기 최대 속도

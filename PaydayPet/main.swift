@@ -8,7 +8,7 @@ import AppKit
 // MARK: - 설정값
 
 enum Config {
-    static let px: CGFloat = 2                               // 픽셀 1칸 = 화면 2pt (작게)
+    static let px: CGFloat = 1.5                               // 픽셀 1칸 = 화면 2pt (작게)
     static let windowSize = CGSize(width: 170, height: 190)  // 펫 창 크기 (돈 떨어질 공간 + 말풍선)
     static let walkSpeed: ClosedRange<CGFloat> = 38...62     // 걷는 속도 (pt/s)
     static let maxThrow: CGFloat = 2000                      // 던지기 최대 속도
