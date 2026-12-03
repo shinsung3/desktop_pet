@@ -25,6 +25,11 @@ build_app() {
   else
     swiftc -O -swift-version 5 -framework AppKit "$src/main.swift" -o "$app/Contents/MacOS/$exe"
   fi
+  # 같이 들어갈 파일 (예: DevMon/dashboard.py → 앱 Resources)
+  for res in "$src"/*.py(N); do
+    mkdir -p "$app/Contents/Resources"
+    cp "$res" "$app/Contents/Resources/"
+  done
   cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

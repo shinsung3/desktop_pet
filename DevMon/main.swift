@@ -5,15 +5,19 @@ import AppKit
 // 평소엔 화면 아래를 돌아다니다가 문제가 생기면 점프하면서 경고등을 켬.
 // 기획: docs/devmon-pet-plan.md
 //
-// 지금 단계(M1): 수집 + 판정만. 펫 화면은 M2에서.
+//
+//   DevMon                        펫 실행
 //   DevMon --dump                 지금 상태를 JSON으로 출력
 //   DevMon --dump --samples 20    3초 간격으로 20번 수집한 뒤 출력 (급증 판정 확인용)
+//   DevMon --selftest             판정 규칙 자체 테스트
+//   DevMon --render out.png       상태별 모습 미리보기 PNG
 
 // MARK: - 설정값
 
 enum Config {
     static let sampleInterval: TimeInterval = 3      // 수집 주기 (초)
     static let historySeconds: Double = 120          // 프로세스별로 기억하는 기간
+    static let portInterval: Double = 6              // LISTEN 포트 확인 주기
 
     // 🔴 CPU 급증: 최근 cpuSpikeStreak번 연속 cpuSpikeNow% 이상 + 그 전 평균이 cpuSpikeBaseline% 미만
     static let cpuSpikeNow: Double = 150             // %CPU (100 = 코어 1개)
@@ -27,8 +31,8 @@ enum Config {
     static let memSpikeMB: Double = 1024
     static let memSpikeWindow: Double = 60
     static let memSpikeHold: Double = 300            // 메모리 급증 경고 유지 시간 (초)
-    // 🔴 메모리 과다
-    static let memHugeMB: Double = 8192
+    // 🔴 메모리 과다: IDE는 평소에도 8GB 넘게 쓰기도 해서 폭주 수준만 잡음
+    static let memHugeMB: Double = 16384
     // 새로 뜬 프로세스는 이 시간 동안 급증 판정 안 함 (기동 직후 튐 무시)
     static let warmupSeconds: Double = 30
 
@@ -52,8 +56,8 @@ struct Proc {
     let uid: UInt32
     let cpu: Double          // %CPU
     let memMB: Double        // RSS
-    let etime: String        // ps 실행시간 표기 그대로 ([[dd-]hh:]mm:ss)
     let age: Double          // 실행시간 (초)
+    var etime: String { Collector.etimeString(age) }   // [[dd-]hh:]mm:ss (보여줄 때만 계산)
     let args: String
     let name: String         // 보여줄 이름 (Java면 main class 짧은 이름, 앱이면 앱 이름)
     let java: String?        // Java main class 또는 jar 이름 (Java 아니면 nil)
@@ -136,29 +140,144 @@ enum Collector {
         return (first as NSString).lastPathComponent
     }
 
-    static func collect() -> [Proc] {
+    static let native = NativeCollector()
+    static func collect() -> [Proc] { native.collect() }
+
+    static func etimeString(_ secs: Double) -> String {
+        let t = Int(secs), d = t / 86400, h = t % 86400 / 3600, m = t % 3600 / 60, sec = t % 60
+        if d > 0 { return String(format: "%02d-%02d:%02d:%02d", d, h, m, sec) }
+        if h > 0 { return String(format: "%02d:%02d:%02d", h, m, sec) }
+        return String(format: "%02d:%02d", m, sec)
+    }
+}
+
+/// ps 대신 libproc으로 직접 읽음 (CPU 절약)
+/// - 내 프로세스만: proc_pidinfo(TASKALLINFO)로 PPID·시작시각·CPU 시간·RSS
+/// - 커맨드라인은 처음 본 프로세스만 sysctl(KERN_PROCARGS2)로 읽고 캐시
+/// - CPU%는 직전 수집과의 CPU 시간 차이 / 지난 시간 (ps의 감쇠 평균보다 급증에 빠름)
+/// - 포트(lsof)는 비싸서 Config.portInterval마다만
+final class NativeCollector {
+    private struct Known { let start: UInt64; let args: String; let java: String?; let name: String }
+    private var known: [Int32: Known] = [:]
+    private var lastCPU: [Int32: (cpuNs: Double, at: Double)] = [:]
+    private var ports: [Int32: [Int]] = [:]
+    private var lastPorts: Double = 0
+    private let ticksToNs: Double = {
+        var tb = mach_timebase_info_data_t()
+        mach_timebase_info(&tb)
+        return Double(tb.numer) / Double(tb.denom)
+    }()
+    private let argMax: Int = {
+        var mib = [CTL_KERN, KERN_ARGMAX], v: Int32 = 0, size = MemoryLayout<Int32>.size
+        return sysctl(&mib, 2, &v, &size, nil, 0) == 0 ? Int(v) : 262_144
+    }()
+    private let me = getuid()
+
+    func collect(now: Double = Date().timeIntervalSince1970) -> [Proc] {
+        let n = proc_listallpids(nil, 0)
+        guard n > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(n) + 64)
+        let got = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+        let size = Int32(MemoryLayout<proc_taskallinfo>.size)
+
         var procs: [Proc] = []
-        let ps = run("/bin/ps", ["-Ao", "pid=,ppid=,uid=,pcpu=,rss=,etime=,args="])
-        for line in ps.split(separator: "\n") {
-            let f = fields(line, 7)
-            guard f.count == 7, let pid = Int32(f[0]), let ppid = Int32(f[1]), let uid = UInt32(f[2]),
-                  let cpu = Double(f[3]), let rss = Double(f[4]) else { continue }
-            let args = String(f[6])
-            let java = javaLabel(args)
-            procs.append(Proc(pid: pid, ppid: ppid, uid: uid, cpu: cpu, memMB: rss / 1024,
-                              etime: String(f[5]), age: seconds(f[5]), args: args,
-                              name: displayName(args, java: java), java: java, ports: []))
+        var alive = Set<Int32>()
+        for pid in pids.prefix(Int(max(got, 0))) where pid > 0 {
+            var info = proc_taskallinfo()
+            guard proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &info, size) == size,
+                  info.pbsd.pbi_uid == me else { continue }
+            alive.insert(pid)
+            let start = info.pbsd.pbi_start_tvsec
+            let k: Known
+            if let c = known[pid], c.start == start { k = c } else {
+                let args = Self.args(pid, argMax) ?? Self.name(pid)
+                let java = Collector.javaLabel(args)
+                k = Known(start: start, args: args, java: java, name: Collector.displayName(args, java: java))
+                known[pid] = k
+            }
+            let cpuNs = Double(info.ptinfo.pti_total_user + info.ptinfo.pti_total_system) * ticksToNs
+            var cpu = 0.0
+            if let last = lastCPU[pid], now > last.at {
+                cpu = max(0, (cpuNs - last.cpuNs) / ((now - last.at) * 1e9) * 100)
+            }
+            lastCPU[pid] = (cpuNs, now)
+            let age = max(0, now - Double(start))
+            procs.append(Proc(pid: pid, ppid: Int32(info.pbsd.pbi_ppid), uid: info.pbsd.pbi_uid,
+                              cpu: (cpu * 10).rounded() / 10, memMB: Self.footprintMB(pid) ?? Double(info.ptinfo.pti_resident_size) / 1_048_576,
+                              age: age, args: k.args, name: k.name, java: k.java,
+                              ports: ports[pid] ?? []))
         }
-        var ports: [Int32: Set<Int>] = [:]
-        let lsof = run("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"])
-        for line in lsof.split(separator: "\n").dropFirst() {
-            let c = line.split(separator: " ")
-            guard c.count >= 9, let pid = Int32(c[1]),
-                  let colon = c[8].lastIndex(of: ":"), let port = Int(c[8][c[8].index(after: colon)...]) else { continue }
-            ports[pid, default: []].insert(port)
+        // 사라진 프로세스만 지움 (filter로 사전 전체를 새로 만들면 긴 커맨드라인을 매번 복사함)
+        for pid in known.keys where !alive.contains(pid) { known.removeValue(forKey: pid) }
+        for pid in lastCPU.keys where !alive.contains(pid) { lastCPU.removeValue(forKey: pid) }
+        if now - lastPorts >= Config.portInterval || lastPorts == 0 {
+            ports = Self.listenPorts(procs.map(\.pid))
+            lastPorts = now
         }
-        for i in procs.indices { procs[i].ports = (ports[procs[i].pid] ?? []).sorted() }
+        for i in procs.indices { procs[i].ports = ports[procs[i].pid] ?? [] }
         return procs
+    }
+
+    /// 실제 메모리 사용량 (활성 상태 보기의 '메모리'). RSS는 압축·스왑된 페이지가 돌아올 때 튀어서 급증 오탐이 남.
+    static func footprintMB(_ pid: Int32) -> Double? {
+        var ri = rusage_info_v2()
+        let ok = withUnsafeMutablePointer(to: &ri) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V2, $0) }
+        }
+        return ok == 0 ? Double(ri.ri_phys_footprint) / 1_048_576 : nil
+    }
+
+    /// 실행 인자 (argv를 공백으로 이어 붙임)
+    static func args(_ pid: Int32, _ argMax: Int) -> String? {
+        var mib = [CTL_KERN, KERN_PROCARGS2, pid]
+        var buf = [UInt8](repeating: 0, count: argMax)
+        var size = argMax
+        guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        let argc = buf.withUnsafeBytes { $0.load(as: Int32.self) }
+        var i = MemoryLayout<Int32>.size
+        while i < size && buf[i] != 0 { i += 1 }        // 실행 파일 경로
+        while i < size && buf[i] == 0 { i += 1 }        // 패딩
+        var parts: [String] = []
+        while parts.count < argc && i < size {
+            let s = i
+            while i < size && buf[i] != 0 { i += 1 }
+            parts.append(String(decoding: buf[s..<i], as: UTF8.self))
+            i += 1
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    static func name(_ pid: Int32) -> String {
+        var b = [CChar](repeating: 0, count: 256)
+        proc_name(pid, &b, UInt32(b.count))
+        return String(cString: b)
+    }
+
+    /// LISTEN 중인 TCP 포트 (lsof 대신 libproc: 내 프로세스의 소켓만 훑음)
+    static func listenPorts(_ pids: [Int32]) -> [Int32: [Int]] {
+        var result: [Int32: [Int]] = [:]
+        let fdSize = MemoryLayout<proc_fdinfo>.stride
+        let sockSize = Int32(MemoryLayout<socket_fdinfo>.size)
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: 256)
+        for pid in pids {
+            var bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            guard bytes > 0 else { continue }
+            if Int(bytes) / fdSize > fds.count { fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(bytes) / fdSize + 64) }
+            bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(fds.count * fdSize))
+            guard bytes > 0 else { continue }
+            var set = Set<Int>()
+            for fd in fds.prefix(Int(bytes) / fdSize) where fd.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
+                var si = socket_fdinfo()
+                guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &si, sockSize) == sockSize,
+                      si.psi.soi_kind == Int32(SOCKINFO_TCP) else { continue }
+                let tcp = si.psi.soi_proto.pri_tcp
+                guard tcp.tcpsi_state == Int32(TSI_S_LISTEN) else { continue }
+                let port = Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: tcp.tcpsi_ini.insi_lport)))
+                if port > 0 { set.insert(port) }
+            }
+            if !set.isEmpty { result[pid] = set.sorted() }
+        }
+        return result
     }
 }
 
@@ -216,9 +335,9 @@ final class Detector {
     func update(_ procs: [Proc], now: Double = Date().timeIntervalSince1970) -> Report {
         sampleCount += 1
         let alive = Set(procs.map(\.pid))
-        history = history.filter { alive.contains($0.key) }
-        memSpikeUntil = memSpikeUntil.filter { alive.contains($0.key) }
-        active = active.filter { alive.contains($0.value.pid) }
+        for pid in history.keys where !alive.contains(pid) { history.removeValue(forKey: pid) }
+        for pid in memSpikeUntil.keys where !alive.contains(pid) { memSpikeUntil.removeValue(forKey: pid) }
+        for (k, v) in active where !alive.contains(v.pid) { active.removeValue(forKey: k) }
 
         var spikes: [Spike] = []
         for p in procs where p.mine && p.pid != myPid {
@@ -349,6 +468,1254 @@ final class Detector {
     }
 }
 
+// MARK: - 펫 설정값
+
+enum PetConfig {
+    static let px: CGFloat = 2                                // 픽셀 1칸 = 화면 2pt
+    static let windowSize = CGSize(width: 240, height: 200)   // 펫 창 크기 (말풍선 공간 포함)
+    static let walkSpeed: ClosedRange<CGFloat> = 34...56      // 걷는 속도 (pt/s)
+    static let walkBand: CGFloat = 70                         // 화면 맨 아래에서 이 높이 안에서만 걸어다님
+    static let maxThrow: CGFloat = 2000
+    static let fps: Double = 30
+    static let bubbleDuration: CGFloat = 4.5
+    static let bubbleRepeat: CGFloat = 30                     // 경고가 계속되면 이 간격(초)으로 말풍선 다시
+    static let hopHeight: CGFloat = 18                        // 클릭 폴짝
+    static let hopTime: CGFloat = 0.45
+    static let alarmHopHeight: CGFloat = 16                   // 🔴 경고 점프
+    static let alarmHopTime: CGFloat = 0.38
+    static let alarmHopGap: CGFloat = 0.08
+    static let muteMinutes: Double = 30
+}
+
+enum PetState { case walk, idle, sit, sleep, glide, dragged, alarm, worry }
+
+struct SpriteKey: Hashable {
+    let pose: Sprites.Pose
+    let level: Level
+    let relief: Bool
+    let lampOn: Bool
+}
+
+// MARK: - 픽셀 스프라이트 (모니터 머리 몬스터)
+
+enum Sprites {
+    static let cols = 24, rows = 27
+    static let ground = rows - 1
+    static var width: CGFloat { CGFloat(cols) * PetConfig.px }
+    static var height: CGFloat { CGFloat(rows) * PetConfig.px }
+
+    // 모니터 (머리): 테두리 F, 화면 S/s(줄무늬), 얼굴 E, 전원 램프 p
+    static let monL = 2, monW = 20, monTop = 4, monH = 13     // 테두리 포함
+    static let scrL = 3, scrW = 18, scrTop = 5, scrH = 9      // 화면 안쪽
+
+    enum Face: Hashable { case happy, panic, worry, meh, relief, sleep }
+    enum Legs: Hashable { case walk(Int), stand, sit, dangle(Int), tuck }
+    enum Arms: Hashable { case swing(Int), down, up, wave(Int) }
+
+    struct Pose: Hashable {
+        var face: Face = .happy
+        var blink = false
+        var legs: Legs = .stand
+        var arms: Arms = .down
+        var dir = 1
+    }
+
+    // 눈 3x3, 입 4x2  (X = 얼굴 픽셀)
+    static func eyes(_ f: Face, blink: Bool) -> ([String], [String]) {
+        if blink && f != .panic { return (["...", "...", "XXX"], ["...", "...", "XXX"]) }
+        switch f {
+        case .happy, .relief: return ([".X.", "X.X", "..."], [".X.", "X.X", "..."])     // ^ ^
+        case .panic:          return (["X..", ".XX", "X.."], ["..X", "XX.", "..X"])     // > <
+        case .worry:          return (["XXX", "X.X", "XXX"], ["XXX", "X.X", "XXX"])     // o o
+        case .meh:            return (["...", "XXX", "..."], ["...", "XXX", "..."])     // - -
+        case .sleep:          return (["...", "...", "XXX"], ["...", "...", "XXX"])
+        }
+    }
+    static func mouth(_ f: Face) -> [String] {
+        switch f {
+        case .happy:  return ["X..X", ".XX."]
+        case .panic:  return [".X.X", "X.X."]
+        case .worry:  return [".XX.", ".XX."]
+        case .meh:    return ["....", "XXXX"]
+        case .relief: return ["XXXX", ".XX."]
+        case .sleep:  return ["....", ".XX."]
+        }
+    }
+
+    private static var cache: [Pose: [[Character]]] = [:]
+
+    static func frame(_ p: Pose) -> [[Character]] {
+        if let g = cache[p] { return g }
+        var g = Array(repeating: Array(repeating: Character("."), count: cols), count: rows)
+        let d = p.dir
+
+        // 몸 전체 높이 (걸을 때 들썩, 앉으면 내려앉음)
+        var dy = 0
+        if case .walk(let f) = p.legs, f % 2 == 1 { dy = 1 }
+        if case .sit = p.legs { dy = 3 }
+
+        func put(_ r: Int, _ c: Int, _ ch: Character) {
+            if r >= 0 && r < rows && c >= 0 && c < cols { g[r][c] = ch }
+        }
+
+        // 경고등 + 안테나
+        for r in 0...1 { for c in 10...13 { put(r + dy, c, "A") } }
+        for r in 2...3 { put(r + dy, 11, "k"); put(r + dy, 12, "k") }
+
+        // 모니터
+        for r in 0..<monH {
+            for c in 0..<monW { put(monTop + r + dy, monL + c, r == 0 ? "f" : "F") }
+        }
+        for r in 0..<scrH {
+            for c in 0..<scrW { put(scrTop + r + dy, scrL + c, r % 2 == 1 ? "s" : "S") }
+        }
+        put(monTop + monH - 2 + dy, monL + monW - 3, "p")     // 전원 램프
+
+        // 얼굴 (보는 쪽으로 1칸 치우침)
+        let fx = scrL + (d > 0 ? 2 : 1)
+        let (le, re) = eyes(p.face, blink: p.blink)
+        for (r, line) in le.enumerated() { for (c, ch) in line.enumerated() where ch == "X" { put(scrTop + 2 + r + dy, fx + 2 + c, "E") } }
+        for (r, line) in re.enumerated() { for (c, ch) in line.enumerated() where ch == "X" { put(scrTop + 2 + r + dy, fx + 10 + c, "E") } }
+        for (r, line) in mouth(p.face).enumerated() { for (c, ch) in line.enumerated() where ch == "X" { put(scrTop + 6 + r + dy, fx + 6 + c, "E") } }
+
+        // 목 + 몸통 (키보드)
+        let neck = monTop + monH + dy
+        for c in 10...13 { put(neck, c, "F") }
+        let bodyTop = neck + 1
+        for r in 0..<4 { for c in 6...17 { put(bodyTop + r, c, "B") } }
+        for c in stride(from: 7, through: 16, by: 2) { put(bodyTop + 1, c, "b") }
+        for c in stride(from: 8, through: 15, by: 2) { put(bodyTop + 2, c, "b") }
+
+        // 다리
+        let hipRow = bodyTop + 4
+        let hips = [9, 14]
+        func leg(_ hip: Int, dx: Int, lift: Int, length: Int? = nil) {
+            let end = length.map { hipRow + $0 } ?? (ground - lift)
+            guard end >= hipRow else { return }
+            let n = max(1, end - hipRow)
+            var x = hip
+            for r in hipRow...end {
+                x = hip + Int((Double(dx) * Double(r - hipRow) / Double(n)).rounded())
+                put(r, x, "l")
+            }
+            put(end, x + d, "l")
+        }
+        switch p.legs {
+        case .walk(let f):
+            let pose: [(Int, Int, Int, Int)] = [(-1, 0, 1, 0), (0, 1, 0, 0), (1, 0, -1, 0), (0, 0, 0, 1)]
+            let (dx0, l0, dx1, l1) = pose[f % 4]
+            leg(hips[0], dx: dx0 * d, lift: l0); leg(hips[1], dx: dx1 * d, lift: l1)
+        case .stand:
+            leg(hips[0], dx: 0, lift: 0); leg(hips[1], dx: 0, lift: 0)
+        case .sit:
+            for h in hips { put(ground, h, "l"); put(ground, h + d, "l"); put(ground, h + 2 * d, "l") }
+        case .dangle(let f):
+            let k = f % 2 == 0 ? 1 : -1
+            leg(hips[0], dx: k, lift: 0, length: 3); leg(hips[1], dx: -k, lift: 0, length: 3)
+        case .tuck:
+            leg(hips[0], dx: -1, lift: 0, length: 1); leg(hips[1], dx: 1, lift: 0, length: 1)
+        }
+
+        // 팔
+        let armRow = bodyTop + 1
+        func arm(_ side: Int, up: Bool) {
+            let base = side < 0 ? 5 : 18
+            put(armRow, base, "l")
+            put(armRow + (up ? -1 : 1), base + side, "l")
+            if up { put(armRow - 2, base + side, "l") }
+        }
+        switch p.arms {
+        case .down: arm(-1, up: false); arm(1, up: false)
+        case .up: arm(-1, up: true); arm(1, up: true)
+        case .swing(let f), .wave(let f):
+            let flip = f % 2 == 0
+            arm(-1, up: flip); arm(1, up: !flip)
+        }
+
+        // 외곽선 (팔다리·안테나 같은 가는 선은 제외)
+        let src = g
+        for r in 0..<rows {
+            for c in 0..<cols where src[r][c] == "." {
+                let nb = [(r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)]
+                if nb.contains(where: { $0.0 >= 0 && $0.0 < rows && $0.1 >= 0 && $0.1 < cols && !".lk".contains(src[$0.0][$0.1]) }) {
+                    g[r][c] = "K"
+                }
+            }
+        }
+        cache[p] = g
+        return g
+    }
+
+    /// 화면 색 (레벨별)
+    static func screen(_ level: Level, relief: Bool) -> (NSColor, NSColor) {
+        if relief { return (hex(0xA6F0B4), hex(0x8FE0A0)) }
+        switch level {
+        case .ok:     return (hex(0x8FE3A0), hex(0x7AD08C))
+        case .spike:  return (hex(0xFF7070), hex(0xF05858))
+        case .dupe:   return (hex(0xFFD86B), hex(0xF0C850))
+        case .orphan: return (hex(0xC3CBD6), hex(0xB2BAC6))
+        }
+    }
+
+    static func lampColor(_ level: Level, relief: Bool) -> NSColor {
+        if relief { return hex(0x4CFF7A) }
+        switch level {
+        case .spike:  return hex(0xFF2E2E)
+        case .dupe:   return hex(0xFFC21A)
+        default:      return hex(0x4CFF7A)
+        }
+    }
+
+    static let lampOff = hex(0x5A5F6A)
+
+    static func color(_ ch: Character, level: Level, relief: Bool, lampOn: Bool) -> NSColor? {
+        switch ch {
+        case "K", "k": return hex(0x22252B)
+        case "F": return hex(0x3A3F4B)
+        case "f": return hex(0x565C6B)
+        case "S": return screen(level, relief: relief).0
+        case "s": return screen(level, relief: relief).1
+        case "E": return hex(0x1B1F24)
+        case "p": return lampColor(level, relief: relief)
+        case "A": return lampOn ? lampColor(level, relief: relief) : lampOff
+        case "B": return hex(0x4A5262)
+        case "b": return hex(0xC9D1DC)
+        case "l": return hex(0x1B1B1B)
+        default: return nil
+        }
+    }
+
+    private static var images: [SpriteKey: CGImage] = [:]
+    /// 화면과 같은 색 공간으로 만들어야 Core Animation이 이미지를 바꿀 때마다 색 변환을 안 함 (CPU 절약)
+    static let displaySpace: CGColorSpace = NSScreen.main?.colorSpace?.cgColorSpace ?? CGColorSpaceCreateDeviceRGB()
+
+    /// 한 프레임을 이미지로 (화면 2배 해상도)
+    static func image(_ key: SpriteKey) -> CGImage {
+        if let img = images[key] { return img }
+        let g = frame(key.pose)
+        let scale = 2, px = Int(PetConfig.px) * scale
+        let ctx = CGContext(data: nil, width: cols * px, height: rows * px, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: Sprites.displaySpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        for r in 0..<rows {
+            for c in 0..<cols {
+                guard let col = color(g[r][c], level: key.level, relief: key.relief, lampOn: key.lampOn) else { continue }
+                ctx.setFillColor(col.cgColor)
+                ctx.fill(CGRect(x: c * px, y: (rows - 1 - r) * px, width: px, height: px))
+            }
+        }
+        let img = ctx.makeImage()!
+        if images.count > 400 { images.removeAll() }
+        images[key] = img
+        return img
+    }
+
+    private static var particleImages: [String: CGImage] = [:]
+
+    static func particleImage(_ sprite: [String], _ color: NSColor) -> CGImage {
+        let key = sprite.joined(separator: "/") + color.description
+        if let img = particleImages[key] { return img }
+        let px = 4, w = sprite[0].count, h = sprite.count
+        let ctx = CGContext(data: nil, width: w * px, height: h * px, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: Sprites.displaySpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(color.cgColor)
+        for (r, line) in sprite.enumerated() {
+            for (c, ch) in line.enumerated() where ch == "X" { ctx.fill(CGRect(x: c * px, y: (h - 1 - r) * px, width: px, height: px)) }
+        }
+        let img = ctx.makeImage()!
+        particleImages[key] = img
+        return img
+    }
+
+    // 파티클
+    static let heart = ["XX.XX", "XXXXX", "XXXXX", ".XXX.", "..X.."]
+    static let zzz = ["XXXX", "..X.", ".X..", "XXXX"]
+    static let sparkle = ["..X..", "..X..", "XXXXX", "..X..", "..X.."]
+    static let sweat = [".X.", "XXX", "XXX", ".X."]
+    static let question = [".XX.", "X..X", "..X.", ".X..", "....", ".X.."]
+}
+
+func hex(_ v: Int) -> NSColor {
+    NSColor(srgbRed: CGFloat((v >> 16) & 0xFF) / 255, green: CGFloat((v >> 8) & 0xFF) / 255,
+            blue: CGFloat(v & 0xFF) / 255, alpha: 1)
+}
+
+// MARK: - 말풍선 (한 번만 이미지로 그려서 재사용)
+
+struct BubbleArt { let image: CGImage; let size: CGSize }
+
+/// 한글이 들어 있는 고정 글꼴을 써서 시스템 대체 글꼴을 찾지 않게 함
+func makeBubble(small: String, big: String, line: NSColor, bigColor: NSColor, maxWidth: CGFloat) -> BubbleArt? {
+    let smallFont = NSFont(name: "AppleSDGothicNeo-Bold", size: 10.5) ?? .boldSystemFont(ofSize: 10.5)
+    let bigFont = NSFont(name: "AppleSDGothicNeo-ExtraBold", size: 16) ?? .boldSystemFont(ofSize: 16)
+    let s1 = NSAttributedString(string: small, attributes: [.font: smallFont, .foregroundColor: line])
+    let s2 = NSAttributedString(string: big, attributes: [.font: bigFont, .foregroundColor: bigColor])
+    let z1 = s1.size(), z2 = s2.size()
+    let bw = min(maxWidth, (max(z1.width, z2.width) + 18).rounded())
+    let bh = (z1.height + z2.height + 10).rounded()
+    let tail: CGFloat = 6, scale: CGFloat = 2
+    guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(bw * scale), pixelsHigh: Int((bh + tail) * scale),
+                                     bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                     colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+          let gc = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    NSGraphicsContext.current = gc
+    let ctx = gc.cgContext
+    ctx.scaleBy(x: scale, y: scale)
+
+    let by = tail, cx = bw / 2
+    let paper = hex(0xFFFDF6)
+    func blob(_ inset: CGFloat, _ color: NSColor) {
+        color.setFill()
+        let r = CGRect(x: 0, y: by, width: bw, height: bh).insetBy(dx: inset, dy: inset)
+        ctx.fill(CGRect(x: r.minX + 3, y: r.minY, width: r.width - 6, height: r.height))
+        ctx.fill(CGRect(x: r.minX, y: r.minY + 3, width: r.width, height: r.height - 6))
+    }
+    blob(0, line)
+    blob(3, paper)
+    line.setFill()
+    ctx.fill(CGRect(x: cx - 6, y: by - 3, width: 12, height: 3))
+    ctx.fill(CGRect(x: cx - 3, y: by - 6, width: 6, height: 3))
+    paper.setFill()
+    ctx.fill(CGRect(x: cx - 3, y: by - 0.5, width: 6, height: 4))
+    ctx.fill(CGRect(x: cx - 3, y: by - 3, width: 6, height: 3))
+    line.setFill()
+    ctx.fill(CGRect(x: cx - 6, y: by - 3, width: 3, height: 3))
+    ctx.fill(CGRect(x: cx + 3, y: by - 3, width: 3, height: 3))
+
+    s2.draw(at: CGPoint(x: (cx - z2.width / 2).rounded(), y: by + 4))
+    s1.draw(at: CGPoint(x: (cx - z1.width / 2).rounded(), y: by + 4 + z2.height - 1))
+    guard let img = rep.cgImage else { return nil }
+    return BubbleArt(image: img, size: CGSize(width: bw, height: bh + tail))
+}
+
+/// 말풍선 문구 (위: 작은 글씨, 아래: 큰 글씨). 이모지는 글꼴 대체를 부르니 안 씀.
+enum Words {
+    static func clip(_ s: String, _ n: Int = 24) -> String { s.count > n ? String(s.prefix(n - 2)) + ".." : s }
+
+    static func bubble(for r: Report?) -> (small: String, big: String, level: Level) {
+        guard let r else { return ("데브몬이 지켜보는 중", "다 괜찮아요", .ok) }
+        switch r.level {
+        case .spike:
+            let s = r.spikes[0]
+            let big: String
+            switch s.kind {
+            case .cpuSpike, .cpuSustained: big = "CPU \(Int(s.cpu))%"
+            case .memSpike: big = "메모리 급증 \(Detector.gb(s.memMB))"
+            case .memHuge:  big = "메모리 \(Detector.gb(s.memMB))"
+            }
+            let mins = Int((r.time - s.since) / 60)
+            return ("\(clip(s.name)) · PID \(s.pid)\(mins >= 1 ? " · \(mins)분째" : "")", big, .spike)
+        case .dupe:
+            let g = r.dupes[0]
+            return ("중복 실행 의심", "\(clip(g.name, 18)) \(g.procs.count)개", .dupe)
+        case .orphan:
+            return ("고아 빌드 프로세스", "정리할 거 \(r.orphans.reduce(0) { $0 + $1.procs.count })개", .orphan)
+        case .ok:
+            return ("데브몬이 지켜보는 중", "다 괜찮아요", .ok)
+        }
+    }
+
+    static func bigColor(_ l: Level) -> NSColor {
+        switch l {
+        case .spike:  return hex(0xD93636)
+        case .dupe:   return hex(0xB87D00)
+        case .orphan: return hex(0x5A6270)
+        case .ok:     return hex(0x2F8A3A)
+        }
+    }
+}
+
+struct Particle {
+    var sprite: [String]
+    var pos: CGPoint
+    var vel: CGVector
+    var age: CGFloat = 0
+    var life: CGFloat
+    var color: NSColor
+    var scale: CGFloat
+    var gravity: CGFloat = 0
+}
+
+// MARK: - 펫 뷰
+
+final class PetView: NSView {
+    weak var pet: Pet?
+    override var isFlipped: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { pet?.mouseDown(event) }
+    override func mouseDragged(with event: NSEvent) { pet?.mouseDragged(event) }
+    override func mouseUp(with event: NSEvent) { pet?.mouseUp(event) }
+    override func rightMouseDown(with event: NSEvent) { pet?.showMenu(event, in: self) }
+}
+
+// MARK: - 펫
+
+final class Pet {
+    let window: NSPanel
+    let view: PetView
+
+    var pos: CGPoint
+    var vel = CGVector.zero
+    var target = CGPoint.zero
+    var speed: CGFloat = 45
+    var dir: CGFloat = 1
+    var tilt: CGFloat = 0
+    var state: PetState = .idle
+    var stateTime: CGFloat = 0
+    var stateDuration: CGFloat = 2
+    var clock: CGFloat = .random(in: 0...10)
+
+    var stepPhase: CGFloat = 0
+    var squash: CGFloat = 1
+    var hopT: CGFloat = -1
+    var hopGap: CGFloat = 0
+    var blinkTimer: CGFloat = .random(in: 2...5)
+    var blinking: CGFloat = 0
+    var particles: [Particle] = []
+    var zzzTimer: CGFloat = 0
+    var sweatTimer: CGFloat = 0
+    var turnTimer: CGFloat = 0
+    var fade: CGFloat = 0
+    var leaving = false
+
+    // 감시 상태
+    var report: Report?
+    var level: Level = .ok            // 펫이 반응하는 레벨 (경고 끄기 중이면 .ok)
+    var reliefTime: CGFloat = 0       // > 0 이면 "해결!" 표정
+    var lastAlertKey = ""
+    var bubbleAge: CGFloat = .infinity
+    var sinceBubble: CGFloat = 0
+    var bubbleArt: BubbleArt?
+    var bubbleText: (small: String, big: String, level: Level) = ("", "", .ok)
+
+    var dragOffset = CGPoint.zero
+    var dragStart = CGPoint.zero
+    var dragSamples: [(CGPoint, TimeInterval)] = []
+
+    var onRemove: ((Pet) -> Void)?
+
+    static var W: CGFloat { PetConfig.windowSize.width }
+    static var H: CGFloat { PetConfig.windowSize.height }
+    static let baseY: CGFloat = 26          // 창 바닥에서 발까지 (점프·땀방울 공간)
+
+    init(at origin: CGPoint) {
+        self.pos = origin
+        window = NSPanel(contentRect: NSRect(origin: origin, size: PetConfig.windowSize),
+                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.level = .floating
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        window.isMovable = false
+        window.hidesOnDeactivate = false
+        window.alphaValue = 0
+
+        view = PetView(frame: NSRect(origin: .zero, size: PetConfig.windowSize))
+        view.wantsLayer = true
+        window.contentView = view
+        setupLayers()
+        view.pet = self
+        dir = Bool.random() ? 1 : -1
+        window.orderFrontRegardless()
+    }
+
+    // MARK: 화면 영역
+
+    var currentScreen: NSScreen {
+        let center = CGPoint(x: pos.x + Pet.W / 2, y: pos.y + Pet.baseY + 20)
+        return NSScreen.screens.first { $0.frame.contains(center) }
+            ?? NSScreen.screens.min { dist($0.frame, center) < dist($1.frame, center) }
+            ?? NSScreen.main!
+    }
+
+    private func dist(_ r: CGRect, _ p: CGPoint) -> CGFloat {
+        let dx = max(r.minX - p.x, 0, p.x - r.maxX), dy = max(r.minY - p.y, 0, p.y - r.maxY)
+        return dx * dx + dy * dy
+    }
+
+    /// 창 원점이 움직일 수 있는 범위 (몸이 화면 안에 있도록)
+    static func area(of screen: NSScreen) -> CGRect {
+        let vf = screen.visibleFrame
+        let side = (W - Sprites.width) / 2 - 2
+        let minY = vf.minY - baseY
+        let maxY = vf.maxY - (baseY + Sprites.height + 4)
+        return CGRect(x: vf.minX - side, y: minY, width: vf.width - W + side * 2, height: max(10, maxY - minY))
+    }
+
+    // 화면 영역은 1초에 한 번만 다시 계산 (매 프레임 NSScreen 조회 안 함)
+    private var areaCache: (rect: CGRect, at: CGFloat) = (.zero, -10)
+    var area: CGRect {
+        if clock - areaCache.at > 1 || clock < areaCache.at || state == .dragged {
+            areaCache = (Pet.area(of: currentScreen), clock)
+        }
+        return areaCache.rect
+    }
+
+    /// 걸어갈 곳: 화면 아래쪽 띠 안에서 옆으로
+    func randomTarget() -> CGPoint {
+        let a = area
+        let bandTop = a.minY + PetConfig.walkBand
+        for _ in 0..<10 {
+            let x = min(max(pos.x + .random(in: -400...400), a.minX), a.maxX)
+            let y = CGFloat.random(in: a.minY...min(bandTop, a.maxY))
+            if abs(x - pos.x) > 80 { return CGPoint(x: x, y: y) }
+        }
+        return CGPoint(x: a.midX, y: a.minY)
+    }
+
+    // MARK: 상태
+
+    func enter(_ s: PetState, duration: CGFloat? = nil) {
+        state = s
+        stateTime = 0
+        switch s {
+        case .walk:  target = randomTarget(); speed = .random(in: PetConfig.walkSpeed); stateDuration = 30
+        case .idle:  stateDuration = duration ?? .random(in: 1.5...4)
+        case .sit:   stateDuration = duration ?? .random(in: 4...8)
+        case .sleep: stateDuration = duration ?? .random(in: 10...25)
+        default:     stateDuration = .infinity
+        }
+    }
+
+    func pickNext() {
+        switch level {
+        case .spike: enter(.alarm); return
+        case .dupe:  enter(.worry); return
+        default: break
+        }
+        switch Double.random(in: 0..<1) {
+        case ..<0.62: enter(.walk)
+        case ..<0.84: enter(.idle)
+        case ..<0.94: enter(.sit)
+        default:      enter(.sleep)
+        }
+    }
+
+    // MARK: 감시 결과 반영
+
+    func apply(_ r: Report, muted: Bool) {
+        report = r
+        let newLevel: Level = muted ? .ok : r.level
+        let old = level
+        level = newLevel
+        let key: String
+        switch newLevel {
+        case .spike:  key = "spike:\(r.spikes[0].pid):\(r.spikes[0].kind.rawValue)"
+        case .dupe:   key = "dupe:\(r.dupes[0].label)"
+        default:      key = "\(newLevel)"
+        }
+        let changed = key != lastAlertKey
+        defer { lastAlertKey = key }
+        if ProcessInfo.processInfo.environment["DEVMON_DEBUG"] != nil && (newLevel != old || changed) {
+            FileHandle.standardError.write("[devmon] \(old) → \(newLevel) \(muted ? "(경고 끔)" : r.headline) state=\(state)\n".data(using: .utf8)!)
+        }
+
+        if newLevel != old {
+            switch newLevel {
+            case .spike:
+                if state != .dragged { enter(.alarm) }
+                showBubble()
+            case .dupe:
+                if state != .dragged { enter(.worry) }
+                showBubble()
+            case .orphan:
+                if old == .ok { showBubble() }
+                if state == .alarm || state == .worry { enter(.idle, duration: 1) }
+            case .ok:
+                if old == .spike || old == .dupe { relieve() }
+            }
+        } else if (newLevel == .spike || newLevel == .dupe) && changed {
+            showBubble()      // 범인이 바뀜
+        }
+    }
+
+    func relieve() {
+        reliefTime = 2.5
+        if state == .alarm || state == .worry { enter(.idle, duration: 2.5) }
+        hopT = 0; squash = 0.8
+        sparkleBurst()
+        bubbleText = ("문제 해결!", "휴~ 괜찮아졌어요", .ok)
+        bubbleArt = nil; bubbleAge = 0; sinceBubble = 0
+    }
+
+    func showBubble() {
+        bubbleText = Words.bubble(for: level == .ok ? nil : report)
+        bubbleArt = nil
+        bubbleAge = 0
+        sinceBubble = 0
+    }
+
+    // MARK: 매 프레임
+
+    var lastOrigin = CGPoint(x: -99999, y: -99999)
+    var lastAlpha: CGFloat = -1
+
+    /// 지금 상태에 필요한 갱신 간격 (초). 앱 타이머가 이 값으로 다시 맞춰짐 → 가만히 있을 땐 거의 안 깨어남.
+    var frameInterval: Double {
+        let fast = leaving || fade < 1 || hopT >= 0 || abs(squash - 1) > 0.01
+            || state == .dragged || state == .glide || bubbleAge < 0.2
+            || particles.contains { hypot($0.vel.dx, $0.vel.dy) > 60 || $0.gravity > 0 }
+        if fast { return 1.0 / 30 }
+        switch state {
+        case .walk: return 1.0 / 15                      // 픽셀 펫은 초당 15번이면 충분히 자연스러움
+        case .alarm, .worry: return 1.0 / 20
+        case .idle: return particles.isEmpty && bubbleAge > PetConfig.bubbleDuration ? 1.0 / 8 : 1.0 / 15
+        case .sit, .sleep: return particles.isEmpty && bubbleAge > PetConfig.bubbleDuration ? 1.0 / 4 : 1.0 / 10
+        default: return 1.0 / 20
+        }
+    }
+
+    func update(_ dt: CGFloat) { tick(dt) }
+
+    func tick(_ dt: CGFloat) {
+        stateTime += dt
+        clock += dt
+        let a = area
+
+        switch state {
+        case .walk:
+            let dx = target.x - pos.x, dy = target.y - pos.y
+            let d = hypot(dx, dy)
+            if d > 0.5 {
+                vel = CGVector(dx: dx / d * speed, dy: dy / d * speed)
+                let step = min(d, speed * dt)
+                pos.x += dx / d * step
+                pos.y += dy / d * step
+            }
+            stepPhase += dt * speed / 8
+            if d < 2 || stateTime > stateDuration { vel = .zero; pickNext() }
+
+        case .idle, .sit, .sleep:
+            vel = .zero
+            if state == .idle { faceMouse() }
+            if state == .sleep {
+                zzzTimer -= dt
+                if zzzTimer <= 0 {
+                    zzzTimer = 1.2
+                    spawn(Sprites.zzz, color: hex(0x7A8CA8), scale: 2,
+                          at: CGPoint(x: Pet.W / 2 + 22, y: Pet.baseY + Sprites.height - 6), vel: CGVector(dx: 8, dy: 20), life: 2.2)
+                }
+            }
+            if stateTime > stateDuration { state == .sleep ? enter(.idle, duration: 1) : pickNext() }
+
+        case .alarm:
+            // 🔴 제자리 점프점프 + 땀
+            vel = .zero
+            if hopT < 0 {
+                hopGap -= dt
+                if hopGap <= 0 { hopT = 0; squash = 0.82 }
+            }
+            sweatTimer -= dt
+            if sweatTimer <= 0 {
+                sweatTimer = 0.45
+                let side: CGFloat = Bool.random() ? 1 : -1
+                spawn(Sprites.sweat, color: hex(0x7EC8FF), scale: 2,
+                      at: CGPoint(x: Pet.W / 2 + side * 26 - 3, y: Pet.baseY + Sprites.height - 14 + hopY),
+                      vel: CGVector(dx: side * 30, dy: 40), life: 0.8, gravity: 160)
+            }
+            if level != .spike { enter(.idle, duration: 1) }
+
+        case .worry:
+            // 🟡 두리번두리번
+            vel = .zero
+            turnTimer -= dt
+            if turnTimer <= 0 { turnTimer = .random(in: 0.5...0.9); dir = -dir }
+            if Int(stateTime) % 6 == 5 && particles.isEmpty {
+                spawn(Sprites.question, color: hex(0xB87D00), scale: 2,
+                      at: CGPoint(x: Pet.W / 2 + 22, y: Pet.baseY + Sprites.height), vel: CGVector(dx: 4, dy: 14), life: 1.4)
+            }
+            if level != .dupe { enter(.idle, duration: 1) }
+
+        case .glide:
+            pos.x += vel.dx * dt
+            pos.y += vel.dy * dt
+            let damp = pow(0.2, dt)
+            vel.dx *= damp; vel.dy *= damp
+            if pos.x < a.minX { pos.x = a.minX; vel.dx = abs(vel.dx) * 0.6 }
+            if pos.x > a.maxX { pos.x = a.maxX; vel.dx = -abs(vel.dx) * 0.6 }
+            if pos.y < a.minY { pos.y = a.minY; vel.dy = abs(vel.dy) * 0.6 }
+            if pos.y > a.maxY { pos.y = a.maxY; vel.dy = -abs(vel.dy) * 0.6 }
+            stepPhase += dt * 10
+            if hypot(vel.dx, vel.dy) < 25 { vel = .zero; enter(.idle, duration: .random(in: 0.8...1.5)) }
+
+        case .dragged:
+            stepPhase += dt * 10
+        }
+
+        if state != .dragged {
+            pos.x = min(max(pos.x, a.minX), a.maxX)
+            pos.y = min(max(pos.y, a.minY), a.maxY)
+        }
+        if (state == .walk || state == .glide), abs(vel.dx) > 3 { dir = vel.dx > 0 ? 1 : -1 }
+
+        let wantTilt: CGFloat
+        switch state {
+        case .walk:    wantTilt = sin(stepPhase * .pi / 2) * 0.05
+        case .dragged: wantTilt = sin(clock * 9) * 0.12
+        default:       wantTilt = 0
+        }
+        tilt += (wantTilt - tilt) * min(1, dt * 12)
+
+        if hopT >= 0 {
+            hopT += dt
+            let total = state == .alarm ? PetConfig.alarmHopTime : PetConfig.hopTime
+            if hopT >= total { hopT = -1; squash = 1.18; hopGap = PetConfig.alarmHopGap }
+        }
+        squash += (1 - squash) * min(1, dt * 10)
+
+        blinkTimer -= dt
+        if blinkTimer <= 0 { blinking = 0.15; blinkTimer = .random(in: 2...6) }
+        if blinking > 0 { blinking -= dt }
+        if reliefTime > 0 { reliefTime -= dt }
+
+        bubbleAge += dt
+        sinceBubble += dt
+        if (level == .spike || level == .dupe) && sinceBubble > PetConfig.bubbleRepeat { showBubble() }
+
+        for i in particles.indices {
+            particles[i].age += dt
+            particles[i].vel.dy -= particles[i].gravity * dt
+            particles[i].pos.x += particles[i].vel.dx * dt
+            particles[i].pos.y += particles[i].vel.dy * dt
+        }
+        particles.removeAll { $0.age >= $0.life }
+
+        if leaving {
+            fade -= dt * 2.5
+            if fade <= 0 { close(); onRemove?(self); return }
+        } else if fade < 1 {
+            fade = min(1, fade + dt * 2)
+        }
+        if fade != lastAlpha { window.alphaValue = fade; lastAlpha = fade }
+        if pos != lastOrigin { window.setFrameOrigin(pos); lastOrigin = pos }
+        syncLayers()
+    }
+
+    func faceMouse() {
+        let mx = NSEvent.mouseLocation.x - (pos.x + Pet.W / 2)
+        if abs(mx) > 30 { dir = mx > 0 ? 1 : -1 }
+    }
+
+    func spawn(_ sprite: [String], color: NSColor, scale: CGFloat, at p: CGPoint, vel: CGVector, life: CGFloat, gravity: CGFloat = 0) {
+        particles.append(Particle(sprite: sprite, pos: p, vel: vel, life: life, color: color, scale: scale, gravity: gravity))
+    }
+
+    func sparkleBurst() {
+        for i in 0..<8 {
+            let ang = CGFloat(i) / 8 * .pi * 2
+            spawn(Sprites.sparkle, color: hex(0x4CFF7A), scale: 2,
+                  at: CGPoint(x: Pet.W / 2 - 5 + cos(ang) * 28, y: Pet.baseY + 26 + sin(ang) * 20),
+                  vel: CGVector(dx: cos(ang) * 45, dy: sin(ang) * 35), life: 0.9)
+        }
+    }
+
+    // MARK: 마우스
+
+    func mouseDown(_ e: NSEvent) {
+        let m = NSEvent.mouseLocation
+        dragOffset = CGPoint(x: m.x - pos.x, y: m.y - pos.y)
+        dragStart = m
+        dragSamples = [(m, e.timestamp)]
+    }
+
+    func mouseDragged(_ e: NSEvent) {
+        let m = NSEvent.mouseLocation
+        if state != .dragged {
+            guard hypot(m.x - dragStart.x, m.y - dragStart.y) > 3 else { return }
+            enter(.dragged)
+        }
+        pos = CGPoint(x: m.x - dragOffset.x, y: m.y - dragOffset.y)
+        dragSamples.append((m, e.timestamp))
+        if dragSamples.count > 6 { dragSamples.removeFirst() }
+        window.setFrameOrigin(pos); lastOrigin = pos
+    }
+
+    func mouseUp(_ e: NSEvent) {
+        if state == .dragged {
+            vel = .zero
+            if let f = dragSamples.first, let l = dragSamples.last, l.1 - f.1 > 0.001 {
+                let t = CGFloat(l.1 - f.1)
+                var v = CGVector(dx: (l.0.x - f.0.x) / t, dy: (l.0.y - f.0.y) / t)
+                let sp = hypot(v.dx, v.dy)
+                if sp > PetConfig.maxThrow { v.dx *= PetConfig.maxThrow / sp; v.dy *= PetConfig.maxThrow / sp }
+                vel = v
+            }
+            if hypot(vel.dx, vel.dy) > 60 { enter(.glide) } else { vel = .zero; pickNext() }
+        } else {
+            poke()
+        }
+    }
+
+    /// 클릭: 폴짝 + 지금 상태 말풍선 (M3에서 상태 패널로 바뀜)
+    func poke() {
+        if state != .alarm && state != .worry { enter(.idle, duration: PetConfig.bubbleDuration) }
+        vel = .zero
+        if state != .alarm { hopT = 0; squash = 0.8 }
+        faceMouse()
+        showBubble()
+        if level == .ok {
+            for i in 0..<3 {
+                spawn(Sprites.heart, color: hex(0xFF5C8A), scale: 2,
+                      at: CGPoint(x: Pet.W / 2 - 5 + CGFloat(i - 1) * 20, y: Pet.baseY + Sprites.height),
+                      vel: CGVector(dx: CGFloat(i - 1) * 18, dy: .random(in: 28...40)), life: 1.2)
+            }
+        }
+    }
+
+    func showMenu(_ e: NSEvent, in v: NSView) {
+        let menu = NSMenu()
+        let target = MenuTarget(pet: self)
+        let items = [
+            NSMenuItem(title: "대시보드 보기", action: #selector(MenuTarget.dashboard(_:)), keyEquivalent: ""),
+            NSMenuItem.separator(),
+            NSMenuItem(title: state == .sleep ? "깨우기" : "재우기", action: #selector(MenuTarget.toggleSleep(_:)), keyEquivalent: ""),
+            NSMenuItem(title: AppDelegate.shared?.muted == true ? "경고 다시 켜기" : "경고 \(Int(PetConfig.muteMinutes))분 끄기",
+                       action: #selector(MenuTarget.toggleMute(_:)), keyEquivalent: ""),
+            NSMenuItem(title: "데브몬 삭제 (종료)", action: #selector(MenuTarget.quit(_:)), keyEquivalent: ""),
+        ]
+        for item in items {
+            if !item.isSeparatorItem { item.target = target; item.representedObject = target }
+            menu.addItem(item)
+        }
+        NSMenu.popUpContextMenu(menu, with: e, for: v)
+    }
+
+    func leave() { leaving = true; sparkleBurst() }
+    func close() { window.orderOut(nil); window.close() }
+
+    // MARK: 레이어 (실행 중 화면)
+
+    let bodyLayer = CALayer(), glowLayer = CALayer(), bubbleLayer = CALayer()
+    var particleLayers: [CALayer] = []
+    var shownKey: SpriteKey?
+    var shownBubble: BubbleArt?
+
+    func setupLayers() {
+        guard let root = view.layer else { return }
+        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        for l in [glowLayer, bodyLayer, bubbleLayer] {
+            l.contentsScale = scale
+            l.magnificationFilter = .nearest
+            l.actions = ["position": NSNull(), "bounds": NSNull(), "contents": NSNull(), "transform": NSNull(),
+                         "opacity": NSNull(), "hidden": NSNull()]
+            root.addSublayer(l)
+        }
+        bodyLayer.anchorPoint = CGPoint(x: 0.5, y: 0)
+        bodyLayer.bounds = CGRect(x: 0, y: 0, width: Sprites.width, height: Sprites.height)
+        bubbleLayer.anchorPoint = CGPoint(x: 0.5, y: 0)
+        bubbleLayer.magnificationFilter = .linear
+        glowLayer.bounds = CGRect(x: 0, y: 0, width: 44, height: 44)
+        glowLayer.cornerRadius = 22
+    }
+
+    /// 매 프레임: 바뀐 것만 레이어에 반영 (픽셀을 다시 칠하지 않음 → CPU 거의 안 씀)
+    func syncLayers() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let relief = reliefTime > 0, on = lampOn
+        let sy = Pet.baseY + hopY
+
+        let key = SpriteKey(pose: currentPose, level: level, relief: relief, lampOn: on)
+        if key != shownKey { bodyLayer.contents = Sprites.image(key); shownKey = key }
+        bodyLayer.position = CGPoint(x: (Pet.W / 2).rounded(), y: sy)
+        let t = CATransform3DScale(CATransform3DMakeRotation(tilt, 0, 0, 1), squash, 1 / squash, 1)
+        if !CATransform3DEqualToTransform(bodyLayer.transform, t) { bodyLayer.transform = t }
+
+        glowLayer.isHidden = !on
+        if on {
+            glowLayer.backgroundColor = Sprites.lampColor(level, relief: relief).withAlphaComponent(0.22).cgColor
+            glowLayer.position = CGPoint(x: (Pet.W / 2).rounded(), y: sy + Sprites.height - PetConfig.px)
+        }
+
+        let showBubble = bubbleAge < PetConfig.bubbleDuration
+        bubbleLayer.isHidden = !showBubble
+        if showBubble {
+            if bubbleArt == nil {
+                bubbleArt = makeBubble(small: bubbleText.small, big: bubbleText.big, line: hex(0x22252B),
+                                       bigColor: Words.bigColor(bubbleText.level), maxWidth: Pet.W - 4)
+            }
+            if let art = bubbleArt {
+                if shownBubble?.image !== art.image {
+                    bubbleLayer.contents = art.image
+                    bubbleLayer.bounds = CGRect(origin: .zero, size: art.size)
+                    shownBubble = art
+                }
+                let popIn = min(1, bubbleAge / 0.15)
+                let fadeOut = min(1, (PetConfig.bubbleDuration - bubbleAge) / 0.3)
+                bubbleLayer.opacity = Float(max(0, min(popIn, fadeOut)))
+                let sc = 0.7 + 0.3 * popIn
+                bubbleLayer.transform = CATransform3DMakeScale(sc, sc, 1)
+                bubbleLayer.position = CGPoint(x: (Pet.W / 2).rounded(), y: sy + Sprites.height + 4)
+            }
+        }
+
+        // 파티클: 레이어를 재사용
+        while particleLayers.count < particles.count {
+            let l = CALayer()
+            l.magnificationFilter = .nearest
+            l.anchorPoint = .zero
+            l.actions = ["position": NSNull(), "bounds": NSNull(), "contents": NSNull(), "opacity": NSNull(), "hidden": NSNull()]
+            view.layer?.addSublayer(l)
+            particleLayers.append(l)
+        }
+        for (i, l) in particleLayers.enumerated() {
+            guard i < particles.count else { l.isHidden = true; continue }
+            let p = particles[i]
+            let img = Sprites.particleImage(p.sprite, p.color)
+            if l.contents as! CGImage? !== img {
+                l.contents = img
+                l.bounds = CGRect(x: 0, y: 0, width: CGFloat(p.sprite[0].count) * p.scale, height: CGFloat(p.sprite.count) * p.scale)
+            }
+            l.isHidden = false
+            l.position = CGPoint(x: p.pos.x.rounded(), y: p.pos.y.rounded())
+            l.opacity = Float(max(0, min(1, (p.life - p.age) / 0.4)))
+        }
+        CATransaction.commit()
+    }
+
+    // MARK: 그리기 (미리보기 PNG용)
+
+    var currentPose: Sprites.Pose {
+        var p = Sprites.Pose()
+        p.dir = dir > 0 ? 1 : -1
+        let f = Int(stepPhase)
+        switch level {
+        case .spike:  p.face = .panic
+        case .dupe:   p.face = .worry
+        case .orphan: p.face = .meh
+        case .ok:     p.face = .happy
+        }
+        if reliefTime > 0 { p.face = .relief }
+        if hopT >= 0 {
+            p.legs = .tuck; p.arms = .up
+        } else {
+            switch state {
+            case .walk:    p.legs = .walk(f); p.arms = .swing(f / 2)
+            case .idle:    p.legs = .stand; p.arms = .down
+            case .sit:     p.legs = .sit; p.arms = .down
+            case .sleep:   p.legs = .sit; p.arms = .down; p.face = .sleep
+            case .glide:   p.legs = .dangle(f); p.arms = .up
+            case .dragged: p.legs = .dangle(f); p.arms = .wave(f)
+            case .alarm:   p.legs = .stand; p.arms = .up
+            case .worry:   p.legs = .stand; p.arms = .down
+            }
+        }
+        if blinking > 0 { p.blink = true }
+        return p
+    }
+
+    var hopY: CGFloat {
+        guard hopT >= 0 else { return 0 }
+        let (h, total) = state == .alarm ? (PetConfig.alarmHopHeight, PetConfig.alarmHopTime) : (PetConfig.hopHeight, PetConfig.hopTime)
+        let t = hopT / total
+        return (4 * h * t * (1 - t)).rounded()
+    }
+
+    /// 경고등 켜짐 여부 (🔴 빠르게, 🟡 천천히, 해결 땐 초록 켜짐)
+    var lampOn: Bool {
+        if reliefTime > 0 { return true }
+        switch level {
+        case .spike: return sin(clock * .pi * 2 * 3) > 0
+        case .dupe:  return sin(clock * .pi * 2 * 0.8) > 0
+        default:     return false
+        }
+    }
+
+    func draw(in rect: CGRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let px = PetConfig.px
+        let sx = ((rect.width - Sprites.width) / 2).rounded()
+        let sy = Pet.baseY + hopY
+        let relief = reliefTime > 0
+        let on = lampOn
+
+        // 경고등 불빛 번짐
+        if on {
+            let c = Sprites.lampColor(level, relief: relief)
+            let lampCenter = CGPoint(x: sx + 12 * px, y: sy + CGFloat(Sprites.rows - 1) * px)
+            for (radius, alpha) in [(22.0, 0.10), (15.0, 0.16), (9.0, 0.24)] as [(CGFloat, CGFloat)] {
+                c.withAlphaComponent(alpha).setFill()
+                ctx.fillEllipse(in: CGRect(x: lampCenter.x - radius, y: lampCenter.y - radius, width: radius * 2, height: radius * 2))
+            }
+        }
+
+        // 몸은 (포즈, 레벨, 경고등) 조합별로 한 번만 그려 둔 이미지를 씀 → 매 프레임 픽셀 수백 개를 안 칠함
+        let img = Sprites.image(SpriteKey(pose: currentPose, level: level, relief: relief, lampOn: on))
+        ctx.saveGState()
+        ctx.translateBy(x: sx + Sprites.width / 2, y: sy)
+        ctx.rotate(by: tilt)
+        ctx.scaleBy(x: squash, y: 1 / squash)
+        ctx.translateBy(x: -Sprites.width / 2, y: 0)
+        ctx.interpolationQuality = tilt.magnitude > 0.02 ? .low : .none
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: Sprites.width, height: Sprites.height))
+        ctx.restoreGState()
+        _ = px
+
+        for p in particles { drawParticle(ctx, p) }
+
+        if bubbleAge < PetConfig.bubbleDuration {
+            drawBubble(ctx, rect: rect, bottom: sy + Sprites.height + 4)
+        }
+    }
+
+    func drawParticle(_ ctx: CGContext, _ p: Particle) {
+        let a = max(0, min(1, (p.life - p.age) / 0.4))
+        let s = p.scale, h = CGFloat(p.sprite.count)
+        p.color.withAlphaComponent(a).setFill()
+        for (r, line) in p.sprite.enumerated() {
+            for (c, ch) in line.enumerated() where ch == "X" {
+                ctx.fill(CGRect(x: (p.pos.x + CGFloat(c) * s).rounded(), y: (p.pos.y + (h - 1 - CGFloat(r)) * s).rounded(), width: s, height: s))
+            }
+        }
+    }
+
+    func drawBubble(_ ctx: CGContext, rect: CGRect, bottom: CGFloat) {
+        if bubbleArt == nil {
+            bubbleArt = makeBubble(small: bubbleText.small, big: bubbleText.big, line: hex(0x22252B),
+                                   bigColor: Words.bigColor(bubbleText.level), maxWidth: rect.width - 4)
+        }
+        guard let art = bubbleArt else { return }
+        let popIn = min(1, bubbleAge / 0.15)
+        let fadeOut = min(1, (PetConfig.bubbleDuration - bubbleAge) / 0.3)
+        let scale = 0.7 + 0.3 * popIn
+        let cx = rect.midX
+        ctx.saveGState()
+        ctx.setAlpha(max(0, min(popIn, fadeOut)))
+        ctx.translateBy(x: cx, y: bottom)
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: -cx, y: -bottom)
+        ctx.interpolationQuality = .high
+        ctx.draw(art.image, in: CGRect(x: (cx - art.size.width / 2).rounded(), y: bottom, width: art.size.width, height: art.size.height))
+        ctx.restoreGState()
+    }
+}
+
+final class MenuTarget: NSObject {
+    weak var pet: Pet?
+    init(pet: Pet) { self.pet = pet }
+    @objc func toggleSleep(_ sender: Any?) {
+        guard let pet else { return }
+        if pet.state == .sleep { pet.enter(.idle, duration: 1) } else { pet.enter(.sleep, duration: 60) }
+    }
+    @objc func toggleMute(_ sender: Any?) { AppDelegate.shared?.toggleMute() }
+    @objc func dashboard(_ sender: Any?) { AppDelegate.shared?.openDashboard() }
+    @objc func quit(_ sender: Any?) {
+        pet?.leave()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NSApp.terminate(nil) }
+    }
+}
+
+// MARK: - 앱
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    static weak var shared: AppDelegate?
+    var pet: Pet!
+    var statusItem: NSStatusItem!
+    var headlineItem: NSMenuItem!
+    var muteItem: NSMenuItem!
+    var timer: Timer?
+    var lastTick = CACurrentMediaTime()
+
+    let detector = Detector()
+    let queue = DispatchQueue(label: "devmon.collect", qos: .utility)
+    var collecting = false
+    var lastReport: Report?
+    var muteUntil: Date?
+    var muted: Bool { (muteUntil ?? .distantPast) > Date() }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        AppDelegate.shared = self
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.title = "🖥"
+        let menu = NSMenu()
+        menu.delegate = self
+        headlineItem = NSMenuItem(title: "살펴보는 중…", action: nil, keyEquivalent: "")
+        headlineItem.isEnabled = false
+        menu.addItem(headlineItem)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "대시보드 보기", action: #selector(openDashboard), keyEquivalent: "d"))
+        muteItem = NSMenuItem(title: "", action: #selector(toggleMute), keyEquivalent: "m")
+        menu.addItem(muteItem)
+        menu.addItem(NSMenuItem(title: "불러오기", action: #selector(summon), keyEquivalent: "s"))
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        for item in menu.items where item.action != nil && item.action != #selector(NSApplication.terminate(_:)) { item.target = self }
+        statusItem.menu = menu
+
+        let vf = (NSScreen.main ?? NSScreen.screens[0])
+        let a = Pet.area(of: vf)
+        pet = Pet(at: CGPoint(x: .random(in: a.minX...a.maxX), y: a.minY))
+        pet.enter(.idle, duration: 1.2)
+        pet.sparkleBurst()
+
+        schedule(1 / PetConfig.fps)
+
+        let c = Timer(timeInterval: Config.sampleInterval, repeats: true) { [weak self] _ in self?.collect() }
+        c.tolerance = 0.5
+        RunLoop.main.add(c, forMode: .common)
+        collect()
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        headlineItem.title = lastReport?.headline ?? "살펴보는 중…"
+        muteItem.title = muted ? "경고 다시 켜기" : "경고 \(Int(PetConfig.muteMinutes))분 끄기"
+    }
+
+    func tick() {
+        let now = CACurrentMediaTime()
+        let dt = CGFloat(min(now - lastTick, 0.3))
+        lastTick = now
+        pet?.update(dt)
+        // 펫 상태에 맞춰 타이머 간격 조정
+        let want = pet?.frameInterval ?? 0.25
+        if abs((timer?.timeInterval ?? 0) - want) > 0.001 { schedule(want) }
+    }
+
+    func schedule(_ interval: Double) {
+        timer?.invalidate()
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
+        t.tolerance = interval * 0.25        // 타이머 묶음 처리 허용 → 깨어나는 횟수 감소
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    /// 백그라운드에서 수집·판정 → 메인 스레드에서 펫에 반영. 이전 수집이 안 끝났으면 건너뜀.
+    func collect() {
+        guard !collecting else { return }
+        collecting = true
+        queue.async { [weak self] in
+            guard let self else { return }
+            let r = self.detector.update(Collector.collect())
+            DispatchQueue.main.async {
+                self.collecting = false
+                self.lastReport = r
+                self.pet?.apply(r, muted: self.muted)
+                self.statusItem.button?.title = self.muted ? "🔕" : ["🖥", "🧹", "⚠️", "🔥"][r.level.rawValue]
+            }
+        }
+    }
+
+    @objc func toggleMute() {
+        muteUntil = muted ? nil : Date().addingTimeInterval(PetConfig.muteMinutes * 60)
+        if let r = lastReport { pet.apply(r, muted: muted) }
+        statusItem.button?.title = muted ? "🔕" : "🖥"
+    }
+
+    // MARK: 대시보드 (앱 안의 dashboard.py를 띄우고 브라우저로 염)
+
+    var dashboardProcess: Process?
+    static let dashboardPort: UInt16 = 9999
+
+    static func isListening(_ port: UInt16) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        return withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
+        }
+    }
+
+    @objc func openDashboard() {
+        let port = AppDelegate.dashboardPort
+        let url = URL(string: "http://127.0.0.1:\(port)")!
+        if AppDelegate.isListening(port) { NSWorkspace.shared.open(url); return }
+        guard let script = Bundle.main.url(forResource: "dashboard", withExtension: "py") else {
+            alert("대시보드 파일(dashboard.py)이 앱 안에 없어요. ./build.sh devmon 으로 다시 빌드해 주세요."); return
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        p.arguments = [script.path, "--no-open", "--no-notify", "--idle-exit", "--port", "\(port)"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch {
+            alert("python3를 실행할 수 없어요. 터미널에서 xcode-select --install 로 Command Line Tools를 설치해 주세요."); return
+        }
+        dashboardProcess = p
+        // 서버가 뜰 때까지 잠깐 기다렸다가 열기 (메인 스레드 안 막음)
+        DispatchQueue.global().async {
+            for _ in 0..<30 where !AppDelegate.isListening(port) { Thread.sleep(forTimeInterval: 0.1) }
+            DispatchQueue.main.async { NSWorkspace.shared.open(url) }
+        }
+    }
+
+    func alert(_ text: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "데브몬"
+        a.informativeText = text
+        a.runModal()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        dashboardProcess?.terminate()
+    }
+
+    @objc func summon() {
+        let m = NSEvent.mouseLocation
+        pet.enter(.walk)
+        pet.target = CGPoint(x: m.x - Pet.W / 2, y: min(max(m.y - Pet.baseY - 20, pet.area.minY), pet.area.maxY))
+        pet.speed = 160
+    }
+}
+
+/// 디버그용: `DevMon --render out.png` → 상태별 모습을 한 장의 PNG로 저장
+func renderPreview(to path: String) {
+    func fake(_ level: Level) -> Report {
+        let now = Date().timeIntervalSince1970
+        let spikes = level == .spike ? [Spike(pid: 51184, name: "MyApiApplication", kind: .cpuSpike, cpu: 312, memMB: 1800,
+                                              detail: "", since: now - 180)] : []
+        let row = GroupRow(pid: 52956, ports: [8080], cpu: 1, memMB: 600, etime: "1:00:00")
+        let dupes = level == .dupe ? [Group(label: "a.OrderApiApplication", name: "OrderApiApplication", reason: "",
+                                            procs: [row, row])] : []
+        let orph = level == .orphan ? [Group(label: "x", name: "ExternalJavacProcess", reason: "", procs: Array(repeating: row, count: 60))] : []
+        return Report(time: now, level: level, headline: "", spikes: spikes, dupes: dupes, orphans: orph, samples: 1)
+    }
+    // (상태, 레벨, 걸음, 점프 진행, 말풍선, 해결 표정)
+    let shots: [(PetState, Level, CGFloat, CGFloat, Bool, Bool)] = [
+        (.idle, .ok, 0, -1, true, false), (.walk, .ok, 0, -1, false, false), (.walk, .ok, 1, -1, false, false),
+        (.sleep, .ok, 0, -1, false, false), (.alarm, .spike, 0, 0.19, true, false), (.worry, .dupe, 0, -1, true, false),
+        (.idle, .orphan, 0, -1, true, false), (.idle, .ok, 0, 0.22, true, true),
+    ]
+    let sz = PetConfig.windowSize, scale: CGFloat = 2
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(sz.width * CGFloat(shots.count) * scale),
+                               pixelsHigh: Int(sz.height * scale), bitsPerSample: 8, samplesPerPixel: 4,
+                               hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    NSGraphicsContext.saveGraphicsState()
+    let gc = NSGraphicsContext(bitmapImageRep: rep)!
+    NSGraphicsContext.current = gc
+    let ctx = gc.cgContext
+    ctx.scaleBy(x: scale, y: scale)
+    hex(0xDDE6EE).setFill(); ctx.fill(CGRect(x: 0, y: 0, width: sz.width * CGFloat(shots.count), height: sz.height))
+    let pet = Pet(at: .zero)
+    pet.window.orderOut(nil)
+    for (i, (st, lv, step, hop, bub, relief)) in shots.enumerated() {
+        pet.state = st; pet.level = lv; pet.report = fake(lv); pet.stepPhase = step; pet.tilt = 0; pet.vel = .zero
+        pet.hopT = hop; pet.particles = []; pet.dir = 1; pet.blinking = 0
+        pet.clock = 0.08                                 // 경고등 켜진 순간
+        pet.reliefTime = relief ? 2 : 0
+        pet.bubbleAge = bub ? 1 : .infinity
+        if bub { pet.bubbleText = relief ? ("문제 해결!", "휴~ 괜찮아졌어요", .ok) : Words.bubble(for: lv == .ok ? nil : pet.report) }
+        pet.bubbleArt = nil
+        if st == .alarm {
+            pet.spawn(Sprites.sweat, color: hex(0x7EC8FF), scale: 2, at: CGPoint(x: Pet.W / 2 + 30, y: Pet.baseY + 44), vel: .zero, life: 1)
+            pet.spawn(Sprites.sweat, color: hex(0x7EC8FF), scale: 2, at: CGPoint(x: Pet.W / 2 - 36, y: Pet.baseY + 38), vel: .zero, life: 1)
+        }
+        if st == .sleep { pet.spawn(Sprites.zzz, color: hex(0x7A8CA8), scale: 2, at: CGPoint(x: Pet.W / 2 + 24, y: Pet.baseY + 58), vel: .zero, life: 1) }
+        ctx.saveGState()
+        ctx.translateBy(x: CGFloat(i) * sz.width, y: 0)
+        pet.draw(in: CGRect(origin: .zero, size: sz))
+        ctx.restoreGState()
+    }
+    NSGraphicsContext.restoreGraphicsState()
+    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+}
+
 // MARK: - 실행
 
 func dumpMode(samples: Int) {
@@ -385,7 +1752,7 @@ func selfTest() -> Bool {
     let me = getuid()
     func P(_ pid: Int32, _ java: String?, ppid: Int32 = 500, cpu: Double = 1, mem: Double = 100,
            age: Double = 3600, ports: [Int] = [], name: String? = nil) -> Proc {
-        Proc(pid: pid, ppid: ppid, uid: me, cpu: cpu, memMB: mem, etime: "1:00:00", age: age, args: "",
+        Proc(pid: pid, ppid: ppid, uid: me, cpu: cpu, memMB: mem, age: age, args: "",
              name: name ?? java.map(Collector.shortName) ?? "proc\(pid)", java: java, ports: ports)
     }
 
@@ -433,12 +1800,13 @@ func selfTest() -> Bool {
     for _ in 0..<22 { r = d2.update([P(200, nil, cpu: 400, name: "ide")], now: t); t += 3 }
     check("400% 1분 지속 → 과부하", r.spikes.first?.kind == .cpuSustained)
 
-    // 메모리: 1분 사이 +1.5GB → 급증, 원래 9GB → 과다
+    // 메모리: 1분 사이 +1.5GB → 급증, 17GB → 과다, IDE처럼 원래 9GB는 괜찮음
     let d3 = Detector()
     for i in 0..<21 { r = d3.update([P(300, nil, mem: 500 + Double(i) * 75, name: "leak")], now: t); t += 3 }
     check("1분에 +1.5GB → 메모리 급증", r.spikes.first?.kind == .memSpike)
-    r = Detector().update([P(301, nil, mem: 9000, name: "big")], now: t)
-    check("9GB → 메모리 과다", r.spikes.first?.kind == .memHuge)
+    r = Detector().update([P(301, nil, mem: 17000, name: "big")], now: t)
+    check("17GB → 메모리 과다", r.spikes.first?.kind == .memHuge)
+    check("9GB 꾸준히 → 괜찮음", Detector().update([P(303, nil, mem: 9000, name: "ide")], now: t).level == .ok)
     let d4 = Detector()
     for i in 0..<21 { r = d4.update([P(302, nil, mem: 200 + Double(i) * 100, age: 10, name: "boot")], now: t); t += 3 }
     check("막 뜬 프로세스는 메모리 급증 판정 안 함", r.spikes.isEmpty)
@@ -448,6 +1816,19 @@ func selfTest() -> Bool {
 }
 
 let argv = CommandLine.arguments
+if argv.contains("--bench") {   // 수집·판정 1회 비용 측정
+    let d = Detector()
+    _ = d.update(Collector.collect())
+    var tc = 0.0, tu = 0.0
+    for _ in 0..<20 {
+        let a = CACurrentMediaTime(); let ps = Collector.collect(); let b = CACurrentMediaTime()
+        _ = d.update(ps); let c = CACurrentMediaTime()
+        tc += b - a; tu += c - b
+    }
+    let a = CACurrentMediaTime(); let pp = NativeCollector.listenPorts(Collector.collect().map(\.pid)); let b = CACurrentMediaTime()
+    print(String(format: "collect %.1fms  update %.1fms  ports %.1fms (%d개 프로세스)", tc / 20 * 1000, tu / 20 * 1000, (b - a) * 1000, pp.count))
+    exit(0)
+}
 if argv.contains("--procs") { procsMode(); exit(0) }
 if argv.contains("--selftest") { exit(selfTest() ? 0 : 1) }
 if argv.contains("--dump") {
@@ -456,4 +1837,14 @@ if argv.contains("--dump") {
     exit(0)
 }
 
-print("데브몬 펫 화면은 아직 준비 중이에요 (M2). 지금은 `--dump`만 쓸 수 있어요.")
+if let i = argv.firstIndex(of: "--render"), i + 1 < argv.count {
+    _ = NSApplication.shared
+    renderPreview(to: argv[i + 1])
+    exit(0)
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)   // Dock 아이콘 없이 메뉴바에만
+app.run()
