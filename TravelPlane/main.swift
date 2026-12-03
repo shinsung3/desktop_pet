@@ -11,7 +11,7 @@ enum Config {
     static let windowSize = CGSize(width: 180, height: 180)  // 펫 창 크기 (말풍선/하트 공간 포함)
     static let flySpeed: ClosedRange<CGFloat> = 80...170     // 날아다니는 속도 (pt/s)
     static let maxThrow: CGFloat = 2200                      // 던지기 최대 속도
-    static let fps: Double = 60
+    static let fps: Double = 30
     static let bubbleDuration: CGFloat = 4                   // 말풍선 표시 시간 (초)
     static let hopHeight: CGFloat = 26                       // 클릭했을 때 폴짝 높이
     static let hopTime: CGFloat = 0.5
