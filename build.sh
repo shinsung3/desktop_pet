@@ -35,7 +35,8 @@ build_app() {
   if [[ -f "$src/AppIcon.png" ]]; then
     local iconset=$(mktemp -d)/AppIcon.iconset
     mkdir -p "$iconset" "$app/Contents/Resources"
-    for sz in 16 32 128 256 512; do
+    # 가장 큰 건 512px 한 장만 (256@2x). 1024px와 같은 크기 중복을 빼서 용량 절약
+    for sz in 16 32 128 256; do
       sips -z $sz $sz "$src/AppIcon.png" --out "$iconset/icon_${sz}x${sz}.png" >/dev/null
       sips -z $((sz*2)) $((sz*2)) "$src/AppIcon.png" --out "$iconset/icon_${sz}x${sz}@2x.png" >/dev/null
     done

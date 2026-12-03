@@ -34,8 +34,8 @@
 
 | 파일 | 내용 | 크기 |
 |---|---|---|
-| [`dist/DevMon-mac.zip`](dist/DevMon-mac.zip) | 데브몬 + `데브몬-설치.command` + 사용법 안내문 | 약 1.3MB |
-| [`dist/Rudolph-mac.zip`](dist/Rudolph-mac.zip) | 루돌프 | 약 150KB |
+| [`dist/DevMon-mac.zip`](dist/DevMon-mac.zip) | 데브몬 + `데브몬-설치.command` + 사용법 안내문 | 약 700KB |
+| [`dist/Rudolph-mac.zip`](dist/Rudolph-mac.zip) | 루돌프 | 약 380KB |
 | [`dist/TravelPlane-mac.zip`](dist/TravelPlane-mac.zip) | 여행 비행기 | 약 150KB |
 | [`dist/PaydayPet-mac.zip`](dist/PaydayPet-mac.zip) | 월급 만 원 | 약 170KB |
 | [`dist/Rudolph-windows.zip`](dist/Rudolph-windows.zip) | 루돌프 윈도우 10/11 (64비트, exe 하나) | 약 58MB |
@@ -193,6 +193,7 @@ Rudolph/main.swift       루돌프 (AppKit, 파일 하나)
 TravelPlane/main.swift   여행 비행기
 PaydayPet/main.swift     월급 만 원
 DevMon/main.swift        데브몬 (+ dashboard.py 대시보드, AppIcon.png 앱 아이콘)
+                         (루돌프도 같은 별 아이콘: Rudolph/AppIcon.png)
 build.sh                 빌드 → build/*.app (펫 폴더에 AppIcon.png가 있으면 앱 아이콘으로)
 package.sh               나눠줄 zip → dist/
 dist-readme/             zip에 같이 넣는 안내문·설치 파일
