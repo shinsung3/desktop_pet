@@ -1838,8 +1838,9 @@ final class StatusPanel {
         close.isBordered = false
         close.frame.origin = CGPoint(x: W - pad - close.frame.width + 4, y: y - 2)
         content.addSubview(close)
-        _ = text("●", size: 13, color: levelColor)
+        _ = text("●", size: 13, color: levelColor, width: 16)
         _ = text(r.level == .ok ? "다 괜찮아요" : r.headline, size: 13, weight: .bold, x: pad + 18, width: close.frame.minX - pad - 22)
+        close.removeFromSuperview(); content.addSubview(close)   // 글자 위에 덮이지 않게 맨 위로
         y += 22
         if let t = toast, Date().timeIntervalSince(t.at) < 8 {
             _ = text((t.ok ? "✓ " : "✕ ") + t.text, size: 11, weight: .medium, color: t.ok ? .systemGreen : .systemOrange)
@@ -2140,6 +2141,10 @@ func renderPanel(to path: String) {
     p.pending = "p53001"
     p.toast = ("ExternalJavacProcess (PID 59999) 껐어요", true, Date())
     p.render(force: true)
+    // 모든 버튼이 다른 글자에 가려지지 않았는지 (가운데를 누르면 그 버튼이 눌리는지)
+    let buttons = p.content.subviews.compactMap { $0 as? ActionButton }
+    let covered = buttons.filter { p.content.hitTest(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) !== $0 }
+    print("버튼 \(buttons.count)개, 가려진 버튼 \(covered.count)개 \(covered.map(\.title))")
     let v = p.content
     let bg = NSView(frame: v.bounds); bg.wantsLayer = true
     bg.layer?.backgroundColor = NSColor(white: 0.13, alpha: 1).cgColor
